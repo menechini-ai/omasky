@@ -17,7 +17,7 @@ use omasky_core::settings::{AddOptions, SetOutcome, SettingsPaths};
 use omasky_core::desktop::{needs_confirmation, op_to_cmd};
 use omasky_core::notes::Notes;
 use omasky_core::overlay::{OverlayHost, QsLauncher};
-use omasky_core::protocol::{Request, Response};
+use omasky_core::protocol::{MAX_LINE, Request, Response};
 use omasky_core::setup::{
     build_any_runner, build_any_runner_with_vision, build_runner_with_vision,
 };
@@ -156,6 +156,11 @@ enum Cmd {
         #[command(subcommand)]
         command: OverlayCmd,
     },
+    /// Barra de digitação (abre, fecha ou alterna)
+    Bar {
+        #[command(subcommand)]
+        command: BarCmd,
+    },
     /// Atalho do Omasky no bindings.lua do Hyprland
     Shortcut {
         #[command(subcommand)]
@@ -234,6 +239,19 @@ enum OverlayCmd {
 }
 
 #[derive(Subcommand)]
+enum BarCmd {
+    /// Abre a barra
+    Open,
+    /// Fecha a barra
+    Close,
+    /// Alterna a barra
+    Toggle,
+    /// Envia um pedido JSON lido da entrada padrão
+    #[command(hide = true)]
+    Request,
+}
+
+#[derive(Subcommand)]
 enum ShortcutCmd {
     /// Mostra as teclas do atalho atual
     Show,
@@ -255,6 +273,29 @@ enum ShortcutCmd {
     Esc {
         #[command(subcommand)]
         action: EscCmd,
+    },
+    /// Atalho da barra de digitação (bloco opt-in no bindings.lua)
+    Bar {
+        #[command(subcommand)]
+        action: ShortcutBarCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ShortcutBarCmd {
+    /// Acrescenta o bloco com as teclas dadas; faz backup do arquivo
+    On {
+        /// Teclas separadas por " + "
+        keys: String,
+        /// Não pergunta antes de gravar
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove o bloco; faz backup do arquivo
+    Off {
+        /// Não pergunta antes de gravar
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -465,6 +506,7 @@ fn run() -> Result<ExitCode> {
                 Ok(ExitCode::SUCCESS)
             }
         },
+        Cmd::Bar { command } => rt.block_on(bar(command)),
         Cmd::Shortcut { command } => {
             match command {
                 ShortcutCmd::Show => shortcut::show(None)?,
@@ -485,6 +527,10 @@ fn run() -> Result<ExitCode> {
                     EscCmd::On { yes } => shortcut::esc_on(yes, None)?,
                     EscCmd::Off { yes } => shortcut::esc_off(yes, None)?,
                     EscCmd::Show => shortcut::esc_show(None)?,
+                },
+                ShortcutCmd::Bar { action } => match action {
+                    ShortcutBarCmd::On { keys, yes } => shortcut::bar_on(&keys, yes, None)?,
+                    ShortcutBarCmd::Off { yes } => shortcut::bar_off(yes, None)?,
                 },
             }
             Ok(ExitCode::SUCCESS)
@@ -531,6 +577,10 @@ fn run() -> Result<ExitCode> {
                         Some(m) => println!("{state:?}: {m}"),
                         None => println!("{state:?}"),
                     }
+                    Ok(ExitCode::SUCCESS)
+                }
+                resp @ Response::Pending { .. } => {
+                    println!("{}", serde_json::to_string(&resp)?);
                     Ok(ExitCode::SUCCESS)
                 }
                 Response::Error { message } => {
@@ -601,6 +651,7 @@ async fn make_daemon(process: &CancellationToken) -> Result<(Daemon, Option<Arc<
         .with_vision(grant.clone())
         .with_tmux(Arc::new(omasky_hands::tmux::SystemTmux::default()))
         .with_act(Arc::new(omasky_hands::act::SystemAct::default()))
+        .with_bar_surface(Arc::new(omasky_hands::bar::HyprBar::default()))
         .with_workspace(screen.clone(), window_titles)
         .with_process_shutdown(process.clone())
         .with_intents(intents);
@@ -1136,6 +1187,74 @@ async fn tasks_run(id: &str, raw: &[String], yes: bool) -> Result<ExitCode> {
     .await
 }
 
+async fn bar(cmd: BarCmd) -> Result<ExitCode> {
+    match cmd {
+        BarCmd::Open => bar_toggle(Some(true)).await,
+        BarCmd::Close => bar_toggle(Some(false)).await,
+        BarCmd::Toggle => bar_toggle(None).await,
+        BarCmd::Request => bar_request().await,
+    }
+}
+
+async fn bar_toggle(open: Option<bool>) -> Result<ExitCode> {
+    let (cfg, _) = Config::load(None)?;
+    anyhow::ensure!(
+        cfg.overlay.enabled,
+        "barra desligada: ative [overlay] enabled = true no config.toml"
+    );
+    let sock = socket_path()?;
+    match client::request(&sock, &Request::GetOverlay).await? {
+        Response::Ok {
+            message: Some(message),
+            ..
+        } if message.trim() == "overlay: on" => {}
+        Response::Ok { .. } => {
+            anyhow::bail!("overlay desligado em execução; ligue com `omasky overlay on`")
+        }
+        Response::Error { message } => {
+            eprintln!("erro: {message}");
+            return Ok(ExitCode::FAILURE);
+        }
+        Response::Pending { .. } => {
+            anyhow::bail!("resposta inesperada do daemon para get_overlay")
+        }
+    }
+    daemon_message(&Request::Bar { open }).await
+}
+
+async fn bar_request() -> Result<ExitCode> {
+    use std::io::{BufRead, BufReader, Read};
+    let stdin = std::io::stdin();
+    let mut reader = BufReader::new(stdin.lock()).take(MAX_LINE as u64 + 1);
+    let mut raw = Vec::new();
+    reader.read_until(b'\n', &mut raw)?;
+    if raw.len() > MAX_LINE {
+        anyhow::bail!("linha acima do teto MAX_LINE");
+    }
+    let line = String::from_utf8(raw).map_err(|_| anyhow::anyhow!("JSON inválido"))?;
+    let line = line.trim();
+    if line.is_empty() {
+        anyhow::bail!("linha vazia: pedido JSON ausente");
+    }
+    let req: Request = serde_json::from_str(line)
+        .map_err(|_| anyhow::anyhow!("JSON inválido: pedido malformado"))?;
+    let allowed = matches!(
+        req,
+        Request::Bar { .. }
+            | Request::BarSend { .. }
+            | Request::Pending
+            | Request::Confirm { .. }
+            | Request::Toggle
+    );
+    anyhow::ensure!(
+        allowed,
+        "pedido recusado: comando fora da lista aceita por `bar request`"
+    );
+    let resp = client::request(&socket_path()?, &req).await?;
+    println!("{}", serde_json::to_string(&resp)?);
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Pedido ao daemon: imprime a mensagem fixa da resposta; erro vira saída != 0.
 async fn daemon_message(req: &Request) -> Result<ExitCode> {
     match client::request(&socket_path()?, req).await? {
@@ -1144,6 +1263,10 @@ async fn daemon_message(req: &Request) -> Result<ExitCode> {
                 Some(m) => println!("{m}"),
                 None => println!("{state:?}"),
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        resp @ Response::Pending { .. } => {
+            println!("{}", serde_json::to_string(&resp)?);
             Ok(ExitCode::SUCCESS)
         }
         Response::Error { message } => {

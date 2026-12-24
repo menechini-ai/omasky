@@ -191,6 +191,9 @@ const ESC_BEGIN: &str =
     "-- omasky:esc-stop begin (gerenciado pelo omasky; remova com: omasky shortcut esc off)";
 const ESC_END: &str = "-- omasky:esc-stop end";
 const ESC_BEGIN_TAG: &str = "-- omasky:esc-stop begin";
+const BAR_BEGIN: &str =
+    "-- omasky:bar begin (gerenciado pelo omasky; remova com: omasky shortcut bar off)";
+const BAR_END: &str = "-- omasky:bar end";
 /// Tamanho máximo do bloco gerenciado, marcadores incluídos.
 const ESC_MAX_LINES: usize = 40;
 
@@ -220,15 +223,38 @@ end
     )
 }
 
+/// Bloco gerenciado da barra: um bind fixo para `<exe> bar toggle`.
+pub fn bar_block(keys: &str, exe: &str) -> String {
+    format!(
+        "{BAR_BEGIN}
+o.bind(\"{keys}\", \"Omasky: barra\", \"{exe} bar toggle\")
+{BAR_END}
+"
+    )
+}
+
 /// Faixa de linhas (índices a partir de 0, fim exclusivo) do bloco gerenciado: `None` se não há
 /// nenhum marcador; erro se estiverem quebrados, duplicados ou o bloco passar de 40 linhas.
 fn esc_span(text: &str) -> Result<Option<std::ops::Range<usize>>> {
+    managed_span(text, ESC_BEGIN_TAG, ESC_END, "Esc")
+}
+
+fn bar_span(text: &str) -> Result<Option<std::ops::Range<usize>>> {
+    managed_span(text, "-- omasky:bar begin", BAR_END, "barra")
+}
+
+fn managed_span(
+    text: &str,
+    begin_tag: &str,
+    end_line: &str,
+    label: &str,
+) -> Result<Option<std::ops::Range<usize>>> {
     let (mut begins, mut ends) = (Vec::new(), Vec::new());
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
-        if line.starts_with(ESC_BEGIN_TAG) {
+        if line.starts_with(begin_tag) {
             begins.push(i);
-        } else if line == ESC_END {
+        } else if line == end_line {
             ends.push(i);
         }
     }
@@ -236,7 +262,7 @@ fn esc_span(text: &str) -> Result<Option<std::ops::Range<usize>>> {
         ([], []) => Ok(None),
         (&[b], &[e]) if b < e && e - b < ESC_MAX_LINES => Ok(Some(b..e + 1)),
         _ => bail!(
-            "marcadores do bloco Esc quebrados, duplicados ou com mais de {ESC_MAX_LINES} linhas; corrija o arquivo à mão"
+            "marcadores do bloco {label} quebrados, duplicados ou com mais de {ESC_MAX_LINES} linhas; corrija o arquivo à mão"
         ),
     }
 }
@@ -337,6 +363,73 @@ pub fn esc_show(path: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// Executável do Omasky: da linha do atalho ou o binário atual.
+fn shortcut_exe(text: &str) -> Result<String> {
+    if let Some(exe) = find_line(text)
+        .ok()
+        .and_then(|l| l.exe)
+        .filter(|e| valid_exe(e))
+    {
+        return Ok(exe);
+    }
+    let current = std::env::current_exe().context("não achei o executável atual")?;
+    current
+        .to_str()
+        .filter(|e| valid_exe(e))
+        .map(str::to_owned)
+        .with_context(|| {
+            format!(
+                "o executável {} não segue o padrão /caminho/omasky (letras, números e _ . / -)",
+                current.display()
+            )
+        })
+}
+
+/// Acrescenta o bloco ao fim do `bindings.lua`, com backup e confirmação (a menos que `yes`).
+fn append_managed(
+    target: &Path,
+    meta: &fs::Metadata,
+    text: &str,
+    block: &str,
+    yes: bool,
+) -> Result<PathBuf> {
+    if !yes
+        && !confirm(&format!(
+            "vai acrescentar ao fim de {}:\n{block}",
+            target.display()
+        ))?
+    {
+        bail!("troca cancelada");
+    }
+    let sep = if text.is_empty() || text.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    commit(target, meta, text, &format!("{text}{sep}{block}"))
+}
+
+/// Remove só o trecho entre os marcadores, com backup e confirmação (a menos que `yes`).
+fn remove_managed(
+    target: &Path,
+    meta: &fs::Metadata,
+    text: &str,
+    span: std::ops::Range<usize>,
+    label: &str,
+    yes: bool,
+) -> Result<PathBuf> {
+    let new_text: String = text
+        .split_inclusive('\n')
+        .enumerate()
+        .filter(|(i, _)| !span.contains(i))
+        .map(|(_, l)| l)
+        .collect();
+    if !yes && !confirm(&format!("vai remover o bloco {label} de {}", target.display()))? {
+        bail!("troca cancelada");
+    }
+    commit(target, meta, text, &new_text)
+}
+
 /// Acrescenta o bloco Esc ao fim do `bindings.lua`, com backup e confirmação (a menos que `yes`).
 pub fn esc_on(yes: bool, path: Option<PathBuf>) -> Result<()> {
     let (target, meta) = open_target(path)?;
@@ -355,41 +448,9 @@ pub fn esc_on(yes: bool, path: Option<PathBuf>) -> Result<()> {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    let exe = match find_line(&text)
-        .ok()
-        .and_then(|l| l.exe)
-        .filter(|e| valid_exe(e))
-    {
-        Some(exe) => exe,
-        None => {
-            let current = std::env::current_exe().context("não achei o executável atual")?;
-            current
-                .to_str()
-                .filter(|e| valid_exe(e))
-                .map(str::to_owned)
-                .with_context(|| {
-                    format!(
-                        "o executável {} não segue o padrão /caminho/omasky (letras, números e _ . / -)",
-                        current.display()
-                    )
-                })?
-        }
-    };
+    let exe = shortcut_exe(&text)?;
     let block = esc_block(&exe);
-    if !yes
-        && !confirm(&format!(
-            "vai acrescentar ao fim de {}:\n{block}",
-            target.display()
-        ))?
-    {
-        bail!("troca cancelada");
-    }
-    let sep = if text.is_empty() || text.ends_with('\n') {
-        ""
-    } else {
-        "\n"
-    };
-    let backup = commit(&target, &meta, &text, &format!("{text}{sep}{block}"))?;
+    let backup = append_managed(&target, &meta, &text, &block, yes)?;
     println!("Esc duas vezes: ligado");
     println!("Backup: {}", backup.display());
     println!("O Hyprland recarrega o arquivo sozinho; se não, rode: hyprctl reload");
@@ -404,17 +465,44 @@ pub fn esc_off(yes: bool, path: Option<PathBuf>) -> Result<()> {
         println!("Esc duas vezes: desligado (nada a fazer)");
         return Ok(());
     };
-    let new_text: String = text
-        .split_inclusive('\n')
-        .enumerate()
-        .filter(|(i, _)| !span.contains(i))
-        .map(|(_, l)| l)
-        .collect();
-    if !yes && !confirm(&format!("vai remover o bloco Esc de {}", target.display()))? {
-        bail!("troca cancelada");
-    }
-    let backup = commit(&target, &meta, &text, &new_text)?;
+    let backup = remove_managed(&target, &meta, &text, span, "Esc", yes)?;
     println!("Esc duas vezes: desligado");
+    println!("Backup: {}", backup.display());
+    println!("O Hyprland recarrega o arquivo sozinho; se não, rode: hyprctl reload");
+    Ok(())
+}
+
+/// Acrescenta o bloco da barra ao fim do `bindings.lua`, com backup e confirmação.
+pub fn bar_on(keys: &str, yes: bool, path: Option<PathBuf>) -> Result<()> {
+    ensure!(
+        valid_keys(keys),
+        "teclas inválidas: use letras, números e _ separados por \" + \" (ex.: SUPER + ALT + B)"
+    );
+    let (target, meta) = open_target(path)?;
+    let text = read(&target)?;
+    if bar_span(&text)?.is_some() {
+        println!("Barra: ligado (nada a fazer)");
+        return Ok(());
+    }
+    let exe = shortcut_exe(&text)?;
+    let block = bar_block(keys, &exe);
+    let backup = append_managed(&target, &meta, &text, &block, yes)?;
+    println!("Barra: ligado");
+    println!("Backup: {}", backup.display());
+    println!("O Hyprland recarrega o arquivo sozinho; se não, rode: hyprctl reload");
+    Ok(())
+}
+
+/// Remove só o bloco da barra, com backup e confirmação.
+pub fn bar_off(yes: bool, path: Option<PathBuf>) -> Result<()> {
+    let (target, meta) = open_target(path)?;
+    let text = read(&target)?;
+    let Some(span) = bar_span(&text)? else {
+        println!("Barra: desligado (nada a fazer)");
+        return Ok(());
+    };
+    let backup = remove_managed(&target, &meta, &text, span, "da barra", yes)?;
+    println!("Barra: desligado");
     println!("Backup: {}", backup.display());
     println!("O Hyprland recarrega o arquivo sozinho; se não, rode: hyprctl reload");
     Ok(())

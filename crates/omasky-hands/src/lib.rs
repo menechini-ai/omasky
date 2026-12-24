@@ -1,6 +1,7 @@
 //! Execução de ações no desktop. Sempre por `argv` direto, nunca por shell.
 
 pub mod act;
+pub mod bar;
 pub mod clipboard;
 pub mod discovery;
 pub mod folders;

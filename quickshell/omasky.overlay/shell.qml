@@ -148,8 +148,16 @@ ShellRoot {
 
   Feed {
     id: feed
+    onLine: function(raw) { bar.applyLine(raw) }
     onGeometry: function(data) { root.handleGeometry(data) }
     onGaveUp: Qt.quit()
+  }
+
+  Bar {
+    id: bar
+    theme: root.theme
+    lang: root.lang
+    targetScreen: root.screenAtIndex(root.activeScreen)
   }
 
   Variants {

@@ -71,6 +71,17 @@ pub enum Request {
     },
     /// Informa se o overlay está ligado.
     GetOverlay,
+    /// Abre, fecha ou alterna a barra (`open` ausente alterna).
+    Bar {
+        #[serde(default)]
+        open: Option<bool>,
+    },
+    /// Trata o texto digitado na barra como se tivesse sido dito.
+    BarSend {
+        text: String,
+    },
+    /// Detalhe do pedido de confirmação pendente (só vai a quem pediu).
+    Pending,
     /// Reconstrói o daemon em processo com os TOMLs atuais (só em `Idle` e modo normal).
     Reload,
     /// Encerra o daemon.
@@ -84,9 +95,22 @@ pub enum Response {
         state: State,
         message: Option<String>,
     },
+    Pending {
+        id: u64,
+        name: String,
+        fields: Vec<PendingField>,
+        ttl_secs: u64,
+    },
     Error {
         message: String,
     },
+}
+
+/// Campo do pedido pendente (`key` e `value`) devolvido só pela resposta `pending`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingField {
+    pub key: String,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -151,9 +175,19 @@ pub enum Event {
     Overlay {
         on: bool,
     },
+    /// A barra abriu ou fechou (`hidden` só no fechamento temporário durante uma ação/captura).
+    Bar {
+        open: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        hidden: bool,
+    },
     Error {
         message: String,
     },
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Alvo de um passo: só números, nunca título nem classe de janela.
