@@ -1,0 +1,23 @@
+{
+  "tooltip": "Ajustes do Omasky",
+  "title": "Ajustes do Omasky",
+  "off": "desligado",
+  "off.hint": "O daemon está desligado; ainda é possível ler e salvar ajustes.",
+  "provider": "Provider ativo",
+  "model": "Modelo",
+  "providers": "Providers",
+  "enabled": "ativado",
+  "key": "Definir chave",
+  "key.placeholder": "Chave (oculta, só stdin)",
+  "voice": "Voz",
+  "speed": "Velocidade",
+  "volume": "Volume",
+  "autonomy": "Autonomia",
+  "overlay": "Overlay",
+  "usage": "Uso de hoje",
+  "apply": "Aplicar (recarregar)",
+  "refresh": "Atualizar",
+  "remote.warning": "Um provider remoto recebe o texto das frases e os dados saem da máquina.",
+  "remote.confirm": "Confirmar remoto",
+  "remote.cancel": "Cancelar"
+}

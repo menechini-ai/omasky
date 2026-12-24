@@ -1,0 +1,64 @@
+# Copie para ~/.config/omasky/providers.toml. Sem o arquivo, não há provider configurado.
+# Os modelos abaixo são ilustrativos: use os que o seu serviço realmente oferece
+# (`omasky providers models <id>`).
+# Para criar uma seção a partir de um modelo fixo sem copiar o arquivo, use
+# `omasky providers catalog` e `omasky providers add <template> [--base-url ... --protocol ...]`;
+# provider remoto pede `--yes` depois do aviso de privacidade. O `add` grava `enabled = false`
+# e nunca uma chave.
+# Chave: `api_key_env` (nome de uma variável de ambiente), `api_key` literal neste arquivo
+# ou `omasky providers set-key <id>` (Secret Service). A fonte configurada (api_key_env ou
+# api_key) vence o Secret Service. `api_key` fica em TEXTO PURO: proteja o arquivo com
+# `chmod 600 providers.toml` — com bits de grupo/outros o Omasky recusa o arquivo.
+# Endereços http:// só são aceitos para a própria máquina.
+
+[providers.openai]
+name = "OpenAI"
+protocol = "openai-chat"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+# api_key = "..."   # alternativa literal em texto puro; use api_key OU api_key_env (não os dois). chmod 600.
+default_model = ""        # preencha
+enabled = false
+
+[providers.anthropic]
+name = "Anthropic"
+protocol = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+default_model = ""        # preencha
+enabled = false
+
+[providers.openrouter]
+name = "OpenRouter"
+protocol = "openai-chat"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+default_model = ""        # preencha
+enabled = false
+
+[providers.ollama]
+name = "Ollama (local)"
+protocol = "openai-chat"
+base_url = "http://localhost:11434/v1"
+api_key_env = ""
+default_model = ""        # preencha com um modelo baixado
+enabled = false
+
+# Usa o `claude` (Claude Code) já logado no seu plano: sem chave e sem base_url.
+# Cada frase consome o limite do plano. O texto vai à Anthropic (provider REMOTO).
+# Só gera texto: não aceita ferramentas (nem tools = true).
+[providers.claude]
+name = "Claude (plano logado)"
+protocol = "claude-cli"
+default_model = ""        # opcional
+enabled = false
+
+# Campos opcionais em qualquer provider:
+#   timeout_secs = 60, max_tokens = 1024, temperature = 0.2, context_tokens = 128000,
+#   models = ["alt-1"], streaming = false, tools = false, images = false
+# streaming/tools/images são capacidades declaradas por você; ainda não são verificadas.
+# `images = true` é aceito só em protocolos com serializador de imagem (`openai-chat` e
+# `anthropic`: data URL/bloco base64) — em `claude-cli`, que só gera texto, é recusado. Com
+# `images = true` e `[agents.vision] vision_route = "auto"` (padrão), "analisa workspace" usa a
+# rota de imagem: JPEGs das janelas em mensagem de usuário própria, com aviso de dado não
+# confiável; sem `images = true` fica no OCR.

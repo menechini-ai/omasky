@@ -1,0 +1,83 @@
+# Maintainer: Omasky <local>
+# Rascunho da Fase 5c. NÃO foi testado com makepkg, compilado nem instalado.
+#
+# Pacote local, sem fonte git/remota: `source=()` fica vazio e o build usa a
+# própria árvore do projeto. Este arquivo foi escrito para ficar em
+# packaging/arch/PKGBUILD; a raiz do projeto é $startdir/../.. . Rode a partir
+# daqui ou da raiz, por exemplo:
+#   cd packaging/arch && makepkg -si
+#   makepkg -p packaging/arch/PKGBUILD -si     (a partir da raiz)
+# Se copiar o PKGBUILD para a raiz do projeto, troque `$startdir/../..` por
+# `$startdir` em build() e package().
+#
+# Pré-requisitos que NÃO existem nesta cópia de trabalho (mas existem no repo
+# completo): Cargo.lock (exigido por --locked), crates/*, quickshell/,
+# THIRD_PARTY.md e o arquivo de licença.
+
+pkgname=omasky
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Assistente de voz nativo para Omarchy"
+arch=('x86_64')
+license=('MIT')
+depends=('bubblewrap' 'quickshell' 'grim' 'slurp' 'tesseract')
+optdepends=(
+  'superwhisper: transcrição de voz (obrigatório para ouvir; instale pelo canal oficial)'
+  'edge-tts: resposta falada pelo serviço Microsoft Edge TTS (instale no edge-venv, veja o README)'
+  'tesseract-data-por: idioma português no OCR da leitura de tela (hoje o Omasky usa só eng)'
+  'wtype: apoio opcional de digitação e atalhos no Wayland'
+  'ydotool: clicar e preencher campos (precisa de ydotoold e /dev/uinput)'
+  'tmux: leitura e envio de painel (read_tmux/tmux_send)'
+  'wl-clipboard: leitura da seleção primária (read_page_text)'
+  'kokoro-tts: adaptador de voz local Kokoro (veja scripts/kokoro-tts no README)'
+)
+makedepends=('cargo')
+
+# Sem fonte git: nada é baixado, clonado ou verificado por checksum.
+source=()
+sha256sums=()
+
+build() {
+  # A árvore do projeto é a raiz acima de packaging/arch/.
+  cd "$startdir/../.."
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --release --locked
+}
+
+package() {
+  local root="$startdir/../.."
+  local lic
+  local lic_found=0
+
+  # Binário.
+  install -Dm755 "$srcdir/target/release/omasky" "$pkgdir/usr/bin/omasky"
+
+  # Unidade systemd de USUÁRIO (instalada, mas não habilitada pelo pacote).
+  install -Dm644 "$root/packaging/systemd/omasky.service" \
+    "$pkgdir/usr/lib/systemd/user/omasky.service"
+
+  # Plugin da barra e overlay para `omasky plugin install --from` e
+  # `omasky overlay install --from`.
+  install -d "$pkgdir/usr/share/omasky"
+  cp -a "$root/quickshell/omasky.status" "$pkgdir/usr/share/omasky/"
+  cp -a "$root/quickshell/omasky.settings" "$pkgdir/usr/share/omasky/"
+  cp -a "$root/quickshell/omasky.overlay" "$pkgdir/usr/share/omasky/"
+  install -Dm755 "$root/scripts/kokoro-tts" "$pkgdir/usr/share/omasky/kokoro-tts"
+
+  # Modelos de configuração e aviso de código de terceiros.
+  install -d "$pkgdir/usr/share/doc/$pkgname"
+  install -m644 "$root"/config/*.example.toml "$pkgdir/usr/share/doc/$pkgname/"
+  install -Dm644 "$root/THIRD_PARTY.md" "$pkgdir/usr/share/doc/$pkgname/THIRD_PARTY.md"
+
+  # Licença MIT (Cargo.toml): o repo pode nomear o arquivo de formas diferentes.
+  for lic in LICENSE LICENSE.md LICENSE-MIT COPYING; do
+    if [[ -f "$root/$lic" ]]; then
+      install -Dm644 "$root/$lic" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+      lic_found=1
+      break
+    fi
+  done
+  if (( ! lic_found )); then
+    warning "arquivo de licença MIT não encontrado na raiz do projeto; /usr/share/licenses/$pkgname/LICENSE não foi instalado"
+  fi
+}

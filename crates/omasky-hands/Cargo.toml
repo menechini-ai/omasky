@@ -1,0 +1,20 @@
+[package]
+name = "omasky-hands"
+description = "Execução e descoberta no desktop Omarchy/Hyprland"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+omasky-intents.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+omasky-testutil.workspace = true
+tempfile.workspace = true

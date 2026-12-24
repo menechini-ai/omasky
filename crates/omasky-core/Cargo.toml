@@ -1,0 +1,29 @@
+[package]
+name = "omasky-core"
+description = "Daemon, estado, protocolo e configuração do Omasky"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+omasky-brain.workspace = true
+omasky-ears.workspace = true
+omasky-hands.workspace = true
+omasky-intents.workspace = true
+omasky-mouth.workspace = true
+omasky-policy.workspace = true
+# regex do crates.io não está no cache offline: usa o motor linear já no Cargo.lock (P6a).
+regex-automata = { version = "0.4", default-features = false, features = ["std", "meta", "unicode"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+omasky-testutil.workspace = true
+tempfile.workspace = true

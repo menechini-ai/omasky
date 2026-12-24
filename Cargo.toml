@@ -1,0 +1,70 @@
+[package]
+name = "omasky"
+version = "0.1.0"
+edition = "2024"
+description = "Assistente de voz nativo para Omarchy"
+license = "MIT"
+
+[workspace]
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net", "io-util", "sync", "time", "signal", "fs"] }
+tokio-util = "0.7"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
+omasky-brain = { path = "crates/omasky-brain" }
+omasky-core = { path = "crates/omasky-core" }
+omasky-ears = { path = "crates/omasky-ears" }
+omasky-hands = { path = "crates/omasky-hands" }
+omasky-intents = { path = "crates/omasky-intents" }
+omasky-mouth = { path = "crates/omasky-mouth" }
+omasky-policy = { path = "crates/omasky-policy" }
+omasky-testutil = { path = "crates/omasky-testutil" }
+
+[[bin]]
+name = "omasky"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+omasky-brain.workspace = true
+omasky-core.workspace = true
+omasky-ears.workspace = true
+omasky-hands.workspace = true
+omasky-intents.workspace = true
+omasky-mouth.workspace = true
+omasky-policy.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+omasky-core.workspace = true
+omasky-ears.workspace = true
+omasky-hands.workspace = true
+omasky-mouth.workspace = true
+omasky-testutil.workspace = true
+tempfile.workspace = true
+toml.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

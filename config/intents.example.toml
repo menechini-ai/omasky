@@ -1,0 +1,40 @@
+# Intents do usuário do Omasky. Copie para ~/.config/omasky/intents.toml.
+#
+# O arquivo precisa ser seu, regular (não symlink) e sem escrita para outros:
+#   chmod 600 ~/.config/omasky/intents.toml
+# Limites: até 64 KiB e 64 entradas. O daemon só lê o arquivo ao iniciar
+# (reinicie para recarregar). Teste com: omasky intents list / omasky intents test "frase".
+#
+# Cada [[intents]] tem:
+#   name   id único [a-z0-9_], até 40 caracteres
+#   say    de 1 a 16 frases, cada uma com 2 a 8 palavras e até 80 caracteres
+#   lang   opcional
+#   reply  opcional, até 120 caracteres (é falado pelo Edge TTS remoto: sem segredos)
+#   e EXATAMENTE UM entre: launch, omarchy, desktop.
+# Não há shell nem comando livre.
+
+# launch: abre um aplicativo instalado pelo id do .desktop (sem o sufixo).
+[[intents]]
+name = "meu_navegador"
+say = ["abrir meu navegador", "abre o navegador pessoal"]
+launch = "firefox"
+reply = "Abrindo o navegador."
+
+# omarchy: só rotas da allowlist do Omasky que existam no catálogo do seu Omarchy.
+[[intents]]
+name = "meu_bloqueio"
+say = ["bloquear minha tela"]
+omarchy = "system lock"
+
+# desktop: operação fechada do Hyprland (focus_workspace N, move_window_to_workspace N,
+# toggle_fullscreen, toggle_maximized, toggle_floating, next_workspace, previous_workspace).
+[[intents]]
+name = "meu_workspace_dois"
+say = ["levar-me ao workspace dois"]
+desktop = "focus_workspace 2"
+
+# close_window é destrutivo: o Omasky pergunta e só executa após você dizer "sim".
+[[intents]]
+name = "meu_fechar_janela"
+say = ["fechar esta janela agora"]
+desktop = "close_window"

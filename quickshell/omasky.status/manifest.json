@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "omasky.status",
+  "name": "Omasky",
+  "version": "1.0.0",
+  "author": "omasky",
+  "license": "MIT",
+  "description": "Omasky voice assistant state in the Omarchy bar, with a card to listen, stop and confirm.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Omasky",
+    "description": "Voice assistant state, last heard and reply, and yes/no confirmation.",
+    "category": "Status",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "omaskyBin": "omasky"
+    },
+    "schema": [
+      {
+        "key": "omaskyBin",
+        "type": "string",
+        "label": "omasky binary",
+        "defaultValue": "omasky"
+      }
+    ]
+  }
+}

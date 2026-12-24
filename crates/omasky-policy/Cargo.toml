@@ -1,0 +1,10 @@
+[package]
+name = "omasky-policy"
+description = "Política: o que pode ser executado"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+omasky-intents.workspace = true
+serde_json.workspace = true

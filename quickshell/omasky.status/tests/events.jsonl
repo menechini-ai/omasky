@@ -1,0 +1,17 @@
+{"type": "state", "state": "idle"}
+{"type": "state", "state": "listening"}
+{"type": "state", "state": "transcribing"}
+{"type": "state", "state": "thinking"}
+{"type": "state", "state": "executing"}
+{"type": "state", "state": "speaking"}
+{"type": "state", "state": "confirming"}
+{"type": "state", "state": "interrupted"}
+{"type": "state", "state": "error"}
+{"type": "heard", "text": "abre o navegador e procura receita de bolo de cenoura com cobertura de chocolate muito longa receita de bolo de cenoura com cobertura de chocolate muito longa receita de bolo de cenoura com cobertura de chocolate muito longa receita de bolo de cenoura com cobertura de chocolate muito longa receita de bolo de cenoura com cobertura de chocolate muito longa receita de bolo de cenoura com cobertura de chocolate muito longa receita de bolo de cenoura com cobertura de chocolate muito longa receita de bolo de cenoura com cobertura de chocolate muito longa receita de bolo de cenoura com cobertura de chocolate muito longa receita de bolo de cenoura com cobertura de chocolate muito longa "}
+{"type": "intent", "name": "open_app"}
+{"type": "reply", "text": "Claro, aqui vai uma resposta bem longa. Texto de resposta repetido para passar de seiscentos caracteres. Texto de resposta repetido para passar de seiscentos caracteres. Texto de resposta repetido para passar de seiscentos caracteres. Texto de resposta repetido para passar de seiscentos caracteres. Texto de resposta repetido para passar de seiscentos caracteres. Texto de resposta repetido para passar de seiscentos caracteres. Texto de resposta repetido para passar de seiscentos caracteres. Texto de resposta repetido para passar de seiscentos caracteres. Texto de resposta repetido para passar de seiscentos caracteres. Texto de resposta repetido para passar de seiscentos caracteres. Texto de resposta repetido para passar de seiscentos caracteres. Texto de resposta repetido para passar de seiscentos caracteres. "}
+{"type": "provider", "agent": "default", "provider": "anthropic", "model": "modelo-x", "remote": true}
+{"type": "tool", "agent": "default", "name": "list_windows", "ok": true}
+{"type": "confirm_request", "id": 7, "name": "close_active_window", "ttl_secs": 10}
+{"type": "action", "source": "voice", "name": "close_active_window", "risk": "high", "status": "executed"}
+{"type": "error", "message": "falha de exemplo"}

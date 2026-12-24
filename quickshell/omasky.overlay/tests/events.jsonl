@@ -1,0 +1,24 @@
+{"type": "state", "state": "idle"}
+{"type": "overlay", "on": true}
+{"type": "state", "state": "listening"}
+{"type": "heard", "text": "abre o navegador e procura uma receita de bolo de cenoura com cobertura de chocolate bem comprida para testar o corte em cento e vinte caracteres de verdade mesmo sem enrolar muito mais do que isso"}
+{"type": "state", "state": "transcribing"}
+{"type": "state", "state": "thinking"}
+{"type": "step", "label": "mudando para o workspace 2", "target": {"kind": "workspace", "id": 2}, "sensitive": false}
+{"type": "state", "state": "executing"}
+{"type": "reply", "text": "Claro, aqui vai uma resposta bem longa para testar o corte em duzentos caracteres. Texto de resposta repetido para passar de duzentos caracteres. Texto de resposta repetido para passar de duzentos caracteres. Texto de resposta repetido para passar de duzentos caracteres. Texto de resposta repetido para passar de duzentos caracteres. Texto de resposta repetido para passar de duzentos caracteres."}
+{"type": "state", "state": "speaking"}
+{"type": "step", "label": "fechando a janela", "target": {"kind": "active_window"}, "sensitive": false}
+{"type": "state", "state": "confirming"}
+{"type": "confirm_request", "id": 7, "name": "close_active_window", "ttl_secs": 10}
+{"type": "state", "state": "interrupted"}
+{"type": "state", "state": "idle"}
+{"type": "step", "label": "lendo a tela", "sensitive": true}
+{"type": "reply", "text": "texto sensivel que nao pode aparecer"}
+{"type": "mode", "mode": "meeting"}
+{"type": "heard", "text": "isto e ignorado em reuniao"}
+{"type": "step", "label": "mudando para o workspace 3", "target": {"kind": "workspace", "id": 3}, "sensitive": false}
+{"type": "mode", "mode": "normal"}
+{"type": "state", "state": "executing"}
+{"type": "step", "label": "executando um comando", "sensitive": false}
+{"type": "error", "message": "falha de exemplo"}

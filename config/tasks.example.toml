@@ -1,0 +1,66 @@
+# Task Workers (Fase 5a). Copie para ~/.config/omasky/tasks.toml e rode `chmod 600` nele.
+# Ative no config.toml com `[tasks] enabled = true`; confira com `omasky tasks check`.
+#
+# Regras do arquivo:
+# - Precisa ser arquivo regular, do seu usuário, modo 0600 (sem escrita por grupo/outros),
+#   dentro de um diretório também seu. Até 64 KiB e 32 tarefas. Campos desconhecidos são recusados.
+# - O arquivo só é lido na partida: reinicie o daemon para recarregar.
+# - Uma tarefa inválida vira um "problema" e não derruba as outras.
+#
+# Cada [[tasks]] é um argv FIXO, sem shell, rodado dentro do bubblewrap (bwrap):
+#   id            [a-z0-9_]{1,40}, único.
+#   description   1 a 120 caracteres.
+#   argv          1 a 32 elementos; argv[0] é caminho absoluto. Um elemento é literal ou
+#                 exatamente {nome} (parâmetro declarado em [tasks.params.nome]).
+#   cwd           opcional (padrão /tmp); precisa estar dentro de um bind ou ser /tmp.
+#   binds         até 16 pastas/arquivos visíveis no sandbox: { path = "~/x", mode = "ro" | "rw" }
+#                 (padrão ro). `~/` vira o seu home. Home inteiro, ~/.ssh, ~/.gnupg,
+#                 ~/.config/omasky, $XDG_RUNTIME_DIR, /proc, /sys, /dev, /run e / são proibidos.
+#   network       padrão false: sem rede nenhuma. Com true a tarefa tem rede ABERTA (pode enviar
+#                 dados para fora); exige --yes ou "sim" explícito e gera aviso. Mantenha false.
+#   timeout_secs  1 a 3600 (padrão 60).  max_output_kib 1 a 256.  memory_mib 64 a 8192 (1024).
+#   say           opcional: frases (2 a 8 palavras) que pedem a tarefa por voz, sempre com
+#                 confirmação "sim". Só vale sem parâmetros ou com parâmetros que têm default.
+#   [tasks.params.nome]  regex (obrigatória, ancorada pelo Omasky) e default (opcional).
+#
+# AVISO: tarefas são argv fixo, nunca um comando de shell. Interpretadores (sh, bash, python,
+# perl, node, env, awk, xargs, sudo...) só podem rodar SEM parâmetros e sem -c/-e/-x: o script
+# vai como caminho fixo dentro de um bind. A saída da tarefa vai só para o log
+# (~/.local/state/omasky/tasks, modo 0600), nunca ao modelo nem à fala. Você apaga os logs.
+
+# 1. Lista os Downloads (somente leitura, sem parâmetros). Disparo por voz.
+[[tasks]]
+id = "listar_downloads"
+description = "Lista os arquivos da pasta Downloads"
+argv = ["/usr/bin/ls", "-1", "~/Downloads"]
+binds = [{ path = "~/Downloads", mode = "ro" }]
+network = false
+timeout_secs = 30
+say = ["listar downloads"]
+
+# 2. Backup com rsync (precisa estar instalado em /usr/bin/rsync; adapte pastas e opções).
+# Não é interpretador e não tem parâmetros. Documentos entram só leitura; o destino, leitura e escrita.
+[[tasks]]
+id = "backup_documentos"
+description = "Copia ~/Documents para ~/Backup/documentos com rsync"
+argv = ["/usr/bin/rsync", "-a", "--", "~/Documents/", "~/Backup/documentos/"]
+binds = [
+  { path = "~/Documents", mode = "ro" },
+  { path = "~/Backup/documentos", mode = "rw" },
+]
+network = false
+timeout_secs = 600
+say = ["fazer backup dos documentos"]
+
+# 3. Com parâmetro validado por regex. Sem `say`: só por agente (tasks) ou CLI:
+#    omasky tasks run contar_linhas --param arquivo=notas.txt
+[[tasks]]
+id = "contar_linhas"
+description = "Conta as linhas de um arquivo de ~/Notas"
+argv = ["/usr/bin/wc", "-l", "{arquivo}"]
+cwd = "~/Notas"
+binds = [{ path = "~/Notas", mode = "ro" }]
+network = false
+
+[tasks.params.arquivo]
+regex = '[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}'

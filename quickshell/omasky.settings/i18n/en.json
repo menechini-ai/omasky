@@ -1,0 +1,23 @@
+{
+  "tooltip": "Omasky settings",
+  "title": "Omasky settings",
+  "off": "off",
+  "off.hint": "The daemon is off; settings can still be read and saved.",
+  "provider": "Active provider",
+  "model": "Model",
+  "providers": "Providers",
+  "enabled": "enabled",
+  "key": "Set key",
+  "key.placeholder": "API key (hidden, stdin only)",
+  "voice": "Voice",
+  "speed": "Speed",
+  "volume": "Volume",
+  "autonomy": "Autonomy",
+  "overlay": "Overlay",
+  "usage": "Today's usage",
+  "apply": "Apply (reload)",
+  "refresh": "Refresh",
+  "remote.warning": "A remote provider receives the text of your requests and leaves the machine.",
+  "remote.confirm": "Confirm remote",
+  "remote.cancel": "Cancel"
+}

@@ -1,0 +1,12 @@
+{
+  "provider": {"active": "ollama", "model": ""},
+  "providers": [
+    {"id": "ollama", "name": "Ollama (local)", "protocol": "openai-chat", "enabled": true, "default_model": "llama3", "local": true, "key_source": "none"},
+    {"id": "openai", "name": "OpenAI", "protocol": "openai-chat", "enabled": false, "default_model": "", "local": false, "key_source": "none"}
+  ],
+  "mouth": {"provider": "edge-tts", "voice": "pt-BR-FranciscaNeural", "rate": "+0%", "volume": "+0%", "local": false},
+  "autonomy": {"mode": "confirm"},
+  "overlay": {"enabled": false},
+  "folders": {"allow": []},
+  "usage": {"today": "2026-12-22", "providers": {"ollama": {"calls": 3, "input_tokens": 10, "output_tokens": 4}}}
+}

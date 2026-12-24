@@ -1,0 +1,42 @@
+# Copie para ~/.config/omasky/config.toml. Sem o arquivo, valem estes padrões.
+
+[general]
+language = "pt-BR"            # pt-BR ou en-US (idioma das respostas de eco)
+
+[ears]
+provider = "superwhisper"
+binary = "superwhisper"
+timeout_secs = 20
+allow_autopaste = false       # true deixa o Superwhisper digitar a fala nos aplicativos
+
+[mouth]
+enabled = true
+provider = "edge-tts"         # "edge-tts" (serviço Microsoft, remoto) ou "kokoro" (local)
+edge_command = ""             # vazio: ~/.local/share/omasky/edge-venv/bin/edge-tts
+kokoro_command = ""           # vazio: ~/.local/share/omasky/kokoro-venv/bin/kokoro-tts
+voice = "pt-BR-FranciscaNeural"  # edge: pt-BR-FranciscaNeural/pt-BR-AntonioNeural; kokoro: ex. pf_dora
+rate = "+0%"                  # edge: +N%/-N%; kokoro: 0.5..2.0 ou +N%/-N%
+volume = "+0%"
+player = "ffplay"             # ffplay ou mpv
+timeout_secs = 30
+
+[tasks]
+enabled = false               # true liga os Task Workers (tasks.toml, bubblewrap); ver config/tasks.example.toml
+
+[modes]
+enabled = false               # true liga os modos reunião e notas (frases de controle e omasky mode)
+
+[modes.notes]
+enabled = false               # true liga o modo notas (exige modes.enabled = true); ver README "Modos (reunião e notas)"
+
+[autonomy]
+# mode = "confirm"            # "confirm" (padrão): executa e pergunta o que é sensível; "dry-run": fala e mostra cada passo planejado sem executar nada; "guide": igual ao dry-run, mas pede que você faça o passo ("modo simulação", "modo guia", "modo confirmar" por voz)
+
+[vision]
+# window_titles = false       # true inclui o título das janelas na leitura de workspace ("analisa workspace N"); por padrão só a classe e o estado
+
+[overlay]
+# enabled = false             # true permite e inicia no `omasky start` a gota na tela (legendas do que você diz, passo e resposta; só em memória); ver README "Overlay na tela"
+
+[folders]
+# allow = ["~/Downloads", "~/Documentos", "~/Documents", "~/Desktop", "~/Imagens", "~/Pictures"]   # pastas que "o que tem em Downloads" e list_directory podem listar (só nome, tipo e tamanho; 1 nível, até 200 itens); só as que existem valem; `allow = []` não permite nenhuma; nomes vão ao provider remoto só após o seu "sim"

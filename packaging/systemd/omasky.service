@@ -1,0 +1,126 @@
+# Omasky - unidade de USUÁRIO do systemd (systemd --user), NÃO do sistema.
+# Rascunho da Fase 5c: escrito e verificado com `systemd-analyze --user verify`,
+# mas ainda não habilitado nem testado com bwrap/Quickshell reais.
+#
+# Instalação manual:
+#   mkdir -p ~/.config/systemd/user
+#   cp packaging/systemd/omasky.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now omasky.service
+#   journalctl --user -u omasky.service -f
+#
+# Pelo pacote Arch (PKGBUILD), a unidade fica em
+# /usr/lib/systemd/user/omasky.service; nada é habilitado automaticamente.
+
+[Unit]
+Description=Omasky - assistente de voz para Omarchy
+# A sessão gráfica (Wayland/Hyprland) precisa existir antes do daemon: ele fala
+# com o Superwhisper, o hyprctl e o Quickshell (qs). O ambiente do systemd --user
+# deve ter WAYLAND_DISPLAY e HYPRLAND_INSTANCE_SIGNATURE (o Omarchy/Hyprland
+# exporta isso ao iniciar a sessão).
+After=graphical-session.target
+
+[Service]
+Type=simple
+
+# Caminho padrão: binário instalado com `cargo install --path .`.
+# Troque conforme a sua instalação (basta editar esta linha):
+#   %h/.cargo/bin/omasky   -> `cargo install` (padrão acima)
+#   /usr/bin/omasky        -> pacote do sistema (PKGBUILD em packaging/arch/)
+#   %h/.local/bin/omasky   -> cópia local em ~/.local/bin
+ExecStart=%h/.cargo/bin/omasky start
+
+Restart=on-failure
+RestartSec=2
+
+# ---------------------------------------------------------------------------
+# Endurecimento compatível com o bubblewrap (tarefas) e o Quickshell (overlay)
+# ---------------------------------------------------------------------------
+
+# Sem core dump: o processo tem texto ditado, tela lida e chaves em memória.
+LimitCORE=0
+
+# Sem swap: o daemon (e o qs/tarefas filhos) não pode ter páginas sensíveis
+# despejadas em disco. Pode ser ignorado em cgroup v1 ou sem o controlador de
+# memória delegado ao systemd --user; no cgroup v2 do Arch é aplicado.
+MemorySwapMax=0
+
+# Impede ganho de privilégios por setuid/setgid, file capabilities ou
+# capabilities. Não impede user namespaces sem privilégio, que é o caso do
+# bwrap no Arch (não é setuid).
+NoNewPrivileges=yes
+
+# PrivateTmp=no DE PROPÓSITO: com PrivateTmp=yes o serviço ganharia um /tmp
+# privado e deixaria de ver o /tmp real do usuário (sockets e arquivos criados
+# pela sessão gráfica, caminhos passados ao bwrap, e o qs rodando como filho).
+# O bwrap já monta o próprio /tmp (tmpfs de 64 MiB) dentro de cada tarefa.
+# Efeito de ProtectSystem=strict abaixo: o /tmp visto pelo daemon fica somente
+# leitura, mas o sandbox das tarefas tem tmpfs próprio e grava nele normalmente.
+PrivateTmp=no
+
+# Sistema inteiro somente leitura, exceto os caminhos do Omasky em
+# ReadWritePaths= logo abaixo. O bwrap cria o próprio namespace de montagem e
+# continua podendo montar a raiz somente leitura e o tmpfs de /tmp.
+ProtectSystem=strict
+
+# Caminhos em que o Omasky escreve:
+#   %h/.config/omasky       config.toml, agents.toml, providers.toml, tasks.toml, intents.toml
+#   %h/.local/share/omasky  overlay instalado, notes, edge-venv
+#   %t/omasky               socket e temporários ($XDG_RUNTIME_DIR/omasky)
+#   %h/.local/state         logs de tarefas (~/.local/state/omasky/tasks)
+# O prefixo "-" faz o systemd ignorar caminho ausente. Sem ele, exigiria que os caminhos existam na hora
+# de iniciar; se algum faltar, a unidade falha. Crie-os antes:
+#   mkdir -p ~/.config/omasky ~/.local/share/omasky ~/.local/state ~/.local/state/omasky
+#   mkdir -p "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omasky"
+# Como %t é tmpfs e some ao sair da sessão, recrie %t/omasky a cada login ou
+# use uma linha com prefixo "-" (ex.: "-%t/omasky") num drop-in.
+ReadWritePaths=-%h/.config/omasky -%h/.local/share/omasky -%t/omasky -%h/.local/state
+
+# Home somente leitura. O daemon continua lendo ~/.config (configurações, tema
+# do Omarchy em ~/.local/state/omarchy) e o socket em %t/omasky continua
+# gravável porque ReadWritePaths= é aninhado dentro de ProtectHome=read-only
+# (o systemd reabre a escrita nesses subcaminhos). Consequências:
+# - ~/.cache fica somente leitura para o daemon e para o qs (Qt/QML). Se o
+#   Quickshell reclamar do cache, acrescente %h/.cache a ReadWritePaths=.
+# - binds rw de tarefas (bwrap) que apontem para fora de ReadWritePaths=
+#   (ex.: ~/Downloads) herdam a montagem somente leitura e podem ficar sem
+#   escrita dentro do sandbox. Se precisar disso, comente esta linha ou
+#   acrescente o caminho a ReadWritePaths= (expondo mais da home ao daemon).
+ProtectHome=read-only
+
+# ---------------------------------------------------------------------------
+# Itens de endurecimento deixados COMENTADOS de propósito
+# ---------------------------------------------------------------------------
+#
+# RestrictNamespaces=yes
+#   QUEBRA o bwrap: as tarefas exigem namespaces de usuário, montagem, PID e
+#   rede (CLONE_NEWUSER, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWNET).
+#
+# MemoryDenyWriteExecute=yes
+#   QUEBRA o Quickshell: o QML/Qt (V8) usa JIT e precisa de memória gravável e
+#   executável ao mesmo tempo; o `qs` do overlay/barra não subiria.
+#
+# PrivateDevices=yes
+#   PODE QUEBRAR o Quickshell: o /dev mínimo não tem /dev/dri; o Wayland/EGL
+#   pode precisar do render node para desenhar o overlay.
+#
+# SystemCallFilter=@system-service
+#   PODE QUEBRAR o bwrap: ele usa unshare, mount, pivot_root e clonagem com
+#   flags de namespace; sem teste real com bwrap + qs, não vale o risco.
+#
+# SystemCallFilter=~@mount  /  CapabilityBoundingSet=~CAP_SYS_ADMIN
+#   O user namespace do bwrap precisa montar tmpfs e binds; filtrar @mount ou
+#   capabilities pode derrubar a sandbox.
+#
+# ProtectKernelTunables=yes, ProtectKernelModules=yes, ProtectControlGroups=yes,
+# ProtectHostname=yes, ProtectClock=yes
+#   Compatíveis em tese (o bwrap monta /proc e /sys próprios), mas criam mais
+#   namespaces/montagens aninhadas e não foram testados com bwrap e Quickshell
+#   reais nesta fase; ficam para depois do smoke manual.
+#
+# PrivateNetwork=yes  /  RestrictAddressFamilies=...
+#   Não usar: o daemon precisa de rede para o Edge TTS, para provedores remotos
+#   e para um Ollama local.
+
+[Install]
+WantedBy=graphical-session.target
