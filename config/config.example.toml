@@ -36,7 +36,7 @@ enabled = false               # true liga o modo notas (exige modes.enabled = tr
 # window_titles = false       # true inclui o título das janelas na leitura de workspace ("analisa workspace N"); por padrão só a classe e o estado
 
 [overlay]
-# enabled = false             # true permite e inicia no `omasky start` a gota na tela (legendas do que você diz, passo e resposta; só em memória); ver README "Overlay na tela"
+# enabled = false             # true permite e inicia no `omasky start` o overlay e a barra flutuante na tela (legendas do que você diz, passo e resposta; só em memória); barra: `omasky bar toggle` ou `omasky shortcut bar on "SUPER + ALT + B"`; ver README "Overlay na tela" e "Barra flutuante"
 
 [folders]
 # allow = ["~/Downloads", "~/Documentos", "~/Documents", "~/Desktop", "~/Imagens", "~/Pictures"]   # pastas que "o que tem em Downloads" e list_directory podem listar (só nome, tipo e tamanho; 1 nível, até 200 itens); só as que existem valem; `allow = []` não permite nenhuma; nomes vão ao provider remoto só após o seu "sim"

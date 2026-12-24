@@ -4,6 +4,7 @@ import Quickshell.Io
 import "Model.js" as Model
 import "Geometry.js" as Geometry
 import "Theme.js" as Theme
+import "BarModel.js" as BarModel
 
 // Drives the real Model.js, Geometry.js, Theme.js and Feed.qml. The Python
 // side owns the fake directory and checks the fake hyprctl argv log.
@@ -365,6 +366,192 @@ ShellRoot {
       })
     }
 
+    // (c) BarModel.js, the bar's pure logic. Interface fixed by these tests:
+    //   reduce(state, line, now) -> new state from one JSON event line; state may start {}.
+    //   request("confirm", id, accept) -> JSON request string with cmd "confirm".
+    //   focus(state) -> true only when the daemon state is idle or interrupted.
+    //   strings(lang) -> object mapping each text key to its text in pt-BR or en-US.
+    //   visibleText(text) -> text with newlines as ⏎ and bidi characters as \u{XXXX}.
+    function barModelChecks() {
+      suite("bar_guarda_legendas_e_limpa_ao_fechar", function(errs) {
+        var s = BarModel.reduce({}, ev({ type: "bar", open: true }), 1000)
+        s = BarModel.reduce(s, ev({ type: "heard", text: "falei" }), 1000)
+        s = BarModel.reduce(s, ev({ type: "step", label: "passo", sensitive: false }), 1001)
+        s = BarModel.reduce(s, ev({ type: "reply", text: "resposta" }), 1002)
+        same(errs, s.heard, "falei", "heard is kept")
+        same(errs, s.step, "passo", "step is kept")
+        same(errs, s.reply, "resposta", "reply is kept")
+        var closed = BarModel.reduce(s, ev({ type: "bar", open: false }), 1003)
+        same(errs, closed.heard, "", "heard is cleared when the bar closes")
+        same(errs, closed.step, "", "step is cleared when the bar closes")
+        same(errs, closed.reply, "", "reply is cleared when the bar closes")
+      })
+
+      suite("bar_confirmar_e_cancelar_usam_o_id_exibido", function(errs) {
+        var s = BarModel.reduce({}, ev({ type: "bar", open: true }), 1000)
+        s = BarModel.reduce(s, ev({ type: "confirm_request", id: 7, name: "close_active_window", ttl_secs: 10 }), 1000)
+        ok(errs, s !== null && typeof s === "object", "confirm request reduces to a state")
+        var allow = JSON.parse(BarModel.request("confirm", 7, true))
+        same(errs, allow.cmd, "confirm", "allow is a confirm request")
+        same(errs, allow.accept, true, "allow accepts")
+        same(errs, allow.id, 7, "allow carries the displayed id")
+        var cancel = JSON.parse(BarModel.request("confirm", 7, false))
+        same(errs, cancel.cmd, "confirm", "cancel is a confirm request")
+        same(errs, cancel.accept, false, "cancel refuses")
+        same(errs, cancel.id, 7, "cancel carries the displayed id")
+      })
+
+      suite("bar_foco_so_em_idle_ou_interrupted", function(errs) {
+        var states = ["idle", "listening", "transcribing", "thinking", "executing",
+                      "speaking", "confirming", "interrupted", "error"]
+        for (var i = 0; i < states.length; i++) {
+          var open = BarModel.reduce({}, ev({ type: "bar", open: true }), 1000)
+          var s = BarModel.reduce(open, ev({ type: "state", state: states[i] }), 1001)
+          var want = states[i] === "idle" || states[i] === "interrupted"
+          same(errs, !!BarModel.focus(s), want, "focus in " + states[i])
+        }
+      })
+
+      suite("bar_quebra_linha_e_bidi_visiveis", function(errs) {
+        same(errs, BarModel.visibleText("a\nb"), "a⏎b", "newline becomes the return symbol")
+        same(errs, BarModel.visibleText("texto normal"), "texto normal", "plain text is unchanged")
+        same(errs, BarModel.visibleText("a\u202eb"), "a\\u{202E}b", "U+202E is shown escaped")
+        ok(errs, BarModel.visibleText("a\nb").indexOf("\n") < 0, "no raw newline remains")
+        ok(errs, BarModel.visibleText("a\u202eb").indexOf("\u202e") < 0, "no raw bidi remains")
+      })
+
+      suite("bar_texto_invisivel_e_controle_visiveis", function(errs) {
+        same(errs, BarModel.visibleText("a\tb"), "a\\u{0009}b", "tab is shown escaped")
+        same(errs, BarModel.visibleText("\u0000\u0007\u001f"), "\\u{0000}\\u{0007}\\u{001F}", "C0 controls are shown escaped")
+        same(errs, BarModel.visibleText("\u007f\u0080\u009f"), "\\u{007F}\\u{0080}\\u{009F}", "DEL and C1 controls are shown escaped")
+        same(errs, BarModel.visibleText("\u200b\u200c\u200d\u200e\u200f"), "\\u{200B}\\u{200C}\\u{200D}\\u{200E}\\u{200F}", "invisible separators are shown escaped")
+        same(errs, BarModel.visibleText("\u2060\ufeff"), "\\u{2060}\\u{FEFF}", "word joiner and BOM are shown escaped")
+        same(errs, BarModel.visibleText("texto normal"), "texto normal", "plain text is unchanged")
+        same(errs, BarModel.visibleText("a\nb"), "a⏎b", "newline stays the return symbol")
+      })
+
+      suite("bar_permitir_so_apos_pending_com_mesmo_id", function(errs) {
+        var c = BarModel.pendingCheck(7)
+        ok(errs, BarModel.pendingCanAllow(c, 7) === false, "fresh check cannot allow")
+        var ask = BarModel.pendingAsk(c, 3)
+        ok(errs, ask.ask === true, "first pending request is sent")
+        c = ask.check
+        same(errs, c.attempts, 1, "first attempt counted")
+        ok(errs, BarModel.pendingCanAllow(c, 7) === false, "in flight keeps allow disabled")
+        c = BarModel.pendingAnswer(c, { type: "pending", id: 8 })
+        ok(errs, BarModel.pendingCanAllow(c, 7) === false, "other id keeps allow disabled")
+        ask = BarModel.pendingAsk(c, 3)
+        ok(errs, ask.ask === true, "asks again after a mismatched id")
+        c = ask.check
+        same(errs, c.attempts, 2, "second attempt counted")
+        c = BarModel.pendingAnswer(c, { type: "error", message: "no" })
+        ok(errs, BarModel.pendingCanAllow(c, 7) === false, "failure keeps allow disabled")
+        ask = BarModel.pendingAsk(c, 3)
+        ok(errs, ask.ask === true, "asks again after a failure")
+        c = ask.check
+        same(errs, c.attempts, 3, "third attempt counted")
+        c = BarModel.pendingAnswer(c, { type: "pending", id: 7 })
+        ok(errs, BarModel.pendingCanAllow(c, 7) === true, "same id enables allow")
+        ok(errs, BarModel.pendingCanAllow(c, 8) === false, "allow stays bound to the displayed id")
+        ok(errs, BarModel.pendingAsk(c, 3).ask === false, "no more asks once confirmed")
+        var limited = BarModel.pendingCheck(9)
+        for (var i = 0; i < 3; i++) {
+          var next = BarModel.pendingAsk(limited, 3)
+          ok(errs, next.ask === true, "retry " + i + " stays within the limit")
+          limited = BarModel.pendingAnswer(next.check, { type: "error" })
+        }
+        ok(errs, BarModel.pendingAsk(limited, 3).ask === false, "retries stop at the limit")
+        ok(errs, BarModel.pendingCanAllow(limited, 9) === false, "allow stays disabled at the limit")
+      })
+
+      suite("bar_textos_pt_e_en_tem_as_mesmas_chaves", function(errs) {
+        var pt = BarModel.strings("pt-BR")
+        var en = BarModel.strings("en-US")
+        ok(errs, pt !== null && typeof pt === "object" && !Array.isArray(pt), "pt-BR strings is an object")
+        ok(errs, en !== null && typeof en === "object" && !Array.isArray(en), "en-US strings is an object")
+        var ptKeys = Object.keys(pt || {}).sort()
+        var enKeys = Object.keys(en || {}).sort()
+        ok(errs, ptKeys.length > 0, "strings are not empty")
+        same(errs, ptKeys.join(","), enKeys.join(","), "pt-BR and en-US have the same keys")
+        for (var i = 0; i < ptKeys.length; i++) {
+          var key = ptKeys[i]
+          ok(errs, typeof pt[key] === "string" && pt[key].length > 0, "pt-BR " + key + " is non-empty")
+          ok(errs, typeof en[key] === "string" && en[key].length > 0, "en-US " + key + " is non-empty")
+        }
+      })
+
+      suite("bar_ocultacao_temporaria_preserva_conteudo", function(errs) {
+        var s = BarModel.reduce({}, ev({ type: "bar", open: true }), 1000)
+        s = BarModel.reduce(s, ev({ type: "confirm_request", id: 7, name: "type_text", ttl_secs: 10 }), 1000)
+        s = BarModel.reduce(s, ev({ type: "state", state: "confirming" }), 1001)
+        s = BarModel.reduce(s, ev({ type: "heard", text: "falei" }), 1001)
+        s = BarModel.reduce(s, ev({ type: "step", label: "passo", sensitive: false }), 1002)
+        s = BarModel.reduce(s, ev({ type: "reply", text: "resposta" }), 1003)
+        var hidden = BarModel.reduce(s, ev({ type: "bar", open: false, hidden: true }), 1004)
+        same(errs, hidden.open, false, "hidden event keeps window invisible")
+        same(errs, hidden.hidden, true, "temporary hide is marked hidden")
+        same(errs, hidden.heard, "falei", "hidden keeps heard")
+        same(errs, hidden.step, "passo", "hidden keeps step")
+        same(errs, hidden.reply, "resposta", "hidden keeps reply")
+        ok(errs, hidden.pending && hidden.pending.id === 7, "hidden keeps pending")
+        var durante = BarModel.reduce(hidden, ev({ type: "heard", text: "durante" }), 1005)
+        same(errs, durante.heard, "durante", "temporary hiding still accepts heard")
+        var shown = BarModel.reduce(durante, ev({ type: "bar", open: true }), 1006)
+        same(errs, shown.open, true, "restore opens the bar")
+        same(errs, shown.hidden, false, "restore clears hidden")
+        same(errs, shown.heard, "durante", "restore keeps captions")
+        same(errs, shown.step, "passo", "restore keeps step")
+        same(errs, shown.reply, "resposta", "restore keeps reply")
+        ok(errs, shown.pending && shown.pending.id === 7, "restore keeps pending")
+        var closed = BarModel.reduce(shown, ev({ type: "bar", open: false }), 1007)
+        same(errs, closed.open, false, "close closes the bar")
+        same(errs, closed.hidden, false, "close is not hidden")
+        same(errs, closed.heard, "", "close clears heard")
+        same(errs, closed.step, "", "close clears step")
+        same(errs, closed.reply, "", "close clears reply")
+        same(errs, closed.pending, null, "close clears pending")
+      })
+
+      suite("bar_fechada_ignora_legendas", function(errs) {
+        var s = BarModel.reduce({}, ev({ type: "heard", text: "fechada" }), 1000)
+        same(errs, s.heard, "", "closed initial ignores heard")
+        s = BarModel.reduce(s, ev({ type: "step", label: "passo" }), 1000)
+        same(errs, s.step, "", "closed initial ignores step")
+        s = BarModel.reduce(s, ev({ type: "reply", text: "resposta" }), 1000)
+        same(errs, s.reply, "", "closed initial ignores reply")
+        s = BarModel.reduce(s, ev({ type: "bar", open: true }), 1000)
+        s = BarModel.reduce(s, ev({ type: "bar", open: false }), 1001)
+        s = BarModel.reduce(s, ev({ type: "heard", text: "fechada" }), 1002)
+        s = BarModel.reduce(s, ev({ type: "step", label: "passo" }), 1002)
+        s = BarModel.reduce(s, ev({ type: "reply", text: "resposta" }), 1002)
+        same(errs, s.heard + s.step + s.reply, "", "closed bar ignores captions")
+      })
+
+      suite("bar_traduz_pedido_e_mantem_conteudo_cru", function(errs) {
+        var pt = BarModel.strings("pt-BR")
+        var en = BarModel.strings("en-US")
+        for (var i = 0; i < ["type_text", "text", "alias", "value", "active_window"].length; i++) {
+          var key = ["type_text", "text", "alias", "value", "active_window"][i]
+          ok(errs, typeof pt[key] === "string" && pt[key] !== key, "pt-BR translates " + key)
+          ok(errs, typeof en[key] === "string" && en[key] !== key, "en-US translates " + key)
+        }
+        same(errs, BarModel.label("type_text", "pt-BR"), pt.type_text, "action label pt")
+        same(errs, BarModel.label("type_text", "en-US"), en.type_text, "action label en")
+        same(errs, BarModel.label("text", "pt-BR"), pt.text, "field key label pt")
+        same(errs, BarModel.label("active_window", "pt-BR"), pt.active_window, "active_window label pt")
+        ok(errs, BarModel.label("type_text:browser", "pt-BR").indexOf("type_text") < 0,
+          "action with alias is translated")
+        same(errs, BarModel.fieldValue("text", "type_text", "pt-BR"), "type_text", "text content is not translated")
+        same(errs, BarModel.fieldValue("text", "active_window", "en-US"), "active_window", "content active_window literal is not translated")
+        same(errs, BarModel.fieldValue("alias", "active_window", "pt-BR"), pt.active_window, "alias active_window is translated")
+        same(errs, BarModel.fieldValue("alias", "active_window", "en-US"), en.active_window, "alias active_window en is translated")
+        same(errs, BarModel.fieldValue("alias", "browser", "pt-BR"), "browser", "unknown alias falls back raw")
+        var ctrl = "a\u202eb"
+        same(errs, BarModel.label(ctrl, "pt-BR"), BarModel.visibleText(ctrl), "unknown action falls back escaped")
+        same(errs, BarModel.fieldValue("text", ctrl, "pt-BR"), BarModel.visibleText(ctrl), "field content falls back escaped")
+      })
+    }
+
     // (b) Theme and geometry checks, CA17 to CA20.
     function geometryChecks() {
       suite("tema_le_colors_toml_e_cai_no_padrao", function(errs) {
@@ -485,6 +672,8 @@ ShellRoot {
       modelChecks()
       console.log("geometry")
       geometryChecks()
+      console.log("bar")
+      barModelChecks()
 
       waitFor("fixture played", function() {
         return harness.expectedEvents > 0 && harness.feedLines.length >= harness.expectedEvents

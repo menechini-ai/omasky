@@ -619,6 +619,57 @@ O card do plugin `omasky.status` na barra também liga e desliga o overlay (roda
 - A legenda de reunião é regra do renderizador E do daemon (a Fase 5b nem emite `heard` e `reply`).
 - Smoke real no Hyprland (clique atravessando, camada Overlay, voo e prévia do plugin) ainda é manual e não foi verificado.
 
+## Barra flutuante
+
+A barra é uma **segunda janela** (`PanelWindow`, namespace `omasky-bar`, camada Overlay) dentro do **mesmo processo Quickshell do overlay** (`qs -p ~/.local/share/omasky/overlay`). O `shell.qml` instancia `Bar` junto da gota; a barra não é plugin do Omarchy e não tem `manifest.json`.
+
+### Ligar
+
+1. Instale o overlay: `omasky overlay install` (pede confirmação; `--yes` pula). O instalador **nunca sobrescreve** e copia `Bar.qml`/`BarModel.js` junto do resto. Quem já tinha o overlay instalado antes da barra precisa **mover a pasta antiga** (`mv ~/.local/share/omasky/overlay ~/.local/share/omasky/overlay.old`) e instalar de novo, porque a cópia antiga não tem os arquivos da barra e o `shell.qml` ficaria desatualizado.
+2. Em `~/.config/omasky/config.toml`:
+
+```toml
+[overlay]
+enabled = true
+```
+
+3. Ligue o overlay no daemon: `omasky overlay on` (ou reinicie o `omasky start`; com `enabled = true` ele sobe o overlay sozinho).
+4. Use a barra por comando ou atalho:
+
+```sh
+omasky bar toggle               # abre ou fecha
+omasky bar open                 # abre
+omasky bar close                # fecha
+omasky shortcut bar on "SUPER + ALT + B"   # bloco gerenciado em bindings.lua (+ backup, pede confirmação; --yes pula)
+omasky shortcut bar off         # remove só o bloco da barra (+ backup, pede confirmação; --yes pula)
+```
+
+`shortcut bar on` grava um `o.bind` com `<exe> bar toggle` e recusa teclas inválidas; o bloco fica entre `-- omasky:bar begin` e `-- omasky:bar end`. O `omasky bar toggle|open|close` exige `[overlay] enabled = true` e o overlay ligado em execução: com a permissão desligada falha com "barra desligada: ative [overlay] enabled = true no config.toml"; com o overlay desligado, com "overlay desligado em execução; ligue com `omasky overlay on`". Abrir/fechar não persiste no config.
+
+### O que a barra mostra e faz
+
+Campo de texto com **Enviar**, botão **Falar/Parar** (alterna a escuta via `omasky toggle`), **Ouvido**, **Passo**, **Resposta** e, quando há confirmação pendente, título, campos e os botões **Permitir**/**Cancelar**. `Esc` fecha a barra. O texto sempre usa `Text.PlainText` e as cores do tema.
+
+A barra só recebe os eventos do daemon e pede o detalhe da confirmação sob demanda: busca o pedido pendente com `omasky bar request` (JSON `{"cmd":"pending"}`) sempre que está aberta e o daemon está em `Confirming` (inclusive ao reabrir ou subir já em confirmação), e responde com `{"cmd":"confirm","id":...,"accept":...}`. Todo pedido vai pela **stdin** do `omasky bar request`, nunca pelo argv; a lista aceita é fechada (`bar`, `bar_send`, `pending`, `confirm`, `toggle`) e o resto é recusado. O texto digitado vira `bar_send` pela stdin do mesmo comando; não é gravado em disco nem em log. O campo só recebe foco de teclado (`WlrKeyboardFocus.Exclusive`) com a barra aberta e o daemon em `idle`/`interrupted`; nos demais estados o foco é `None`. Nomes de ação e chaves do pedido (e o alias `active_window`) são traduzidos em `BarModel.STRINGS` para pt-BR/en-US, com fallback para o valor cru escapado; o conteúdo dos campos não é traduzido. Com a barra fechada, ouvido/passo/resposta são ignorados.
+
+**Permitir/Cancelar e "sim" por voz:** o pedido de confirmação é de uso único (TTL de 10 s). Os botões Permitir/Cancelar confirmam/negam pelo caminho normal do daemon; por voz, "sim"/"confirmo"/"confirmar" (e `confirm`/`yes`) executa uma vez, "não"/"cancela" nega e qualquer outra frase cancela o pedido por incerteza. Durante o estado `Confirming` o pedido é preservado enquanto o assistente escuta a resposta ("sim" por voz só executa depois de a fala ser classificada).
+
+**Fora do modo normal:** em reunião ou notas a barra limpa e ignora ouvido, passo, resposta e pendência; `bar_send` é recusado com "barra só funciona no modo normal" (sem virar nota e sem executar) e frases de controle (troca de modo, autonomia etc.) são recusadas com "frase de controle não é aceita pela barra".
+
+**Esconder antes de agir ou capturar:** antes de digitar/preencher (`type_text`, `fill_field`), enviar atalho (`send_shortcut`), clicar (`click_text`), enviar ao tmux (`tmux_send`) e antes de ler tela, workspace, janela, tmux, página ou pasta (`read_screen`, `read_workspace`, `read_window`, `read_tmux`, `read_page_text`, `list_directory`), o daemon esconde a barra (evento `bar` com `open:false` e `hidden:true`; o campo `hidden` só aparece nessa ocultação temporária) e **confirma pela sonda `hyprctl -j layers`** que o namespace `omasky-bar` não está mais mapeado, sondando a cada 50 ms por até 1 s mais 300 ms de acomodação. Se a barra não sumir ou a sonda falhar, nada é executado/capturado e a fala é a fixa "Não consegui esconder a barra; nada foi feito."; depois da operação a barra volta a aparecer se o usuário não a tiver fechado. A ocultação temporária preserva ouvido, passo, resposta e pendência; só o fechamento normal limpa.
+
+### Privacidade da barra
+
+- A barra mostra **a resposta inteira na tela, inclusive quando ela deriva de leitura de tela/OCR ou de pasta**, e também os campos do pedido pendente (texto digitado, valor preenchido, alvo etc.). É visível a quem estiver olhando a tela: ao contrário do overlay, a barra não troca respostas sensíveis por "Respondendo...".
+- O texto digitado e o pedido só existem em memória e no stdin do processo `omasky bar request`; não vão a evento, log nem histórico.
+
+### Limitações da barra
+
+- Foco de teclado (`WlrKeyboardFocus.Exclusive` com `PanelWindow`), camadas reais no Hyprland e animações/transições não foram exercitados no Hyprland real; os testes cobrem a lógica pura (`BarModel.js`) e a leitura estática do QML/instalador, com `hyprctl` simulado.
+- A barra depende do mesmo processo/instalação do overlay: se o overlay falhar ou estiver desligado, a barra também não funciona.
+- O `install` não sobrescreve: atualizar exige mover/apagar a pasta de destino antes.
+- Fora de `[overlay] enabled = true` não há como abrir a barra; em reunião/notas a barra limpa ouvido/passo/resposta/pendência e ignora esses eventos, e o `bar_send` é recusado com "barra só funciona no modo normal".
+
 ## Serviço systemd e pacote
 
 Rascunhos da Fase 5c (não instalados nem testados com `makepkg`; nada é habilitado automaticamente):

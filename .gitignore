@@ -1,3 +1,4 @@
 target/
 .rethinking/
 opencode.json
+__pycache__/

@@ -7,15 +7,15 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::autonomy::{self, Autonomy};
 use crate::config::{self, Config};
@@ -26,7 +26,7 @@ use crate::desktop::{
 use crate::modes;
 use crate::notes::{NoteOutcome, Notes, NotesError};
 use crate::overlay::OverlayHost;
-use crate::protocol::{Event, MAX_LINE, MAX_TEXT, Request, Response};
+use crate::protocol::{Event, MAX_LINE, MAX_TEXT, PendingField, Request, Response};
 use crate::state::{Mode, State, StateMachine};
 use crate::step::Step;
 use crate::task_service::{StartError, TaskService};
@@ -42,6 +42,7 @@ use omasky_hands::act::{
     Act, ActOutcome, UnavailableAct, valid_click_text, valid_label,
     valid_text as valid_act_text,
 };
+use omasky_hands::bar::{BarSurface, NoBar};
 use omasky_hands::hypr::{Cycle, Desktop, HyprCmd, Unavailable};
 use omasky_hands::screen::CaptureRoute;
 use omasky_hands::screen::{Screen, UnavailableScreen, WindowProbe};
@@ -73,6 +74,10 @@ const SEND_SHORTCUT: &str = "send_shortcut";
 const CLICK_TEXT: &str = "click_text";
 const FILL_FIELD: &str = "fill_field";
 const ACT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Tempo entre sondas da barra escondida, prazo total e pausa antes de agir/capturar.
+const BAR_HIDE_POLL: Duration = Duration::from_millis(50);
+const BAR_HIDE_TIMEOUT: Duration = Duration::from_secs(1);
+const BAR_HIDE_SETTLE: Duration = Duration::from_millis(300);
 
 /// Ferramenta do agente `tasks` e origem dos pedidos do CLI.
 const RUN_TASK: &str = "run_task";
@@ -82,6 +87,9 @@ const CLI_SOURCE: &str = "cli";
 
 /// Erro de `SetOverlay on` sem a permissão `[overlay] enabled`.
 const OVERLAY_DISABLED: &str = "overlay desligado; ative [overlay] enabled = true no config.toml";
+
+/// Recusa de `BarSend` fora do modo normal (no mesmo lock que abre o turno).
+const BAR_NORMAL_ONLY: &str = "barra só funciona no modo normal";
 
 /// Fala fixa quando o agente raiz passa do limite de ferramentas ou do tempo do turno.
 fn agent_limit_text(lang: Lang, timed_out: bool) -> &'static str {
@@ -207,6 +215,61 @@ impl PendingKind {
             Self::Task { .. } => "write",
         }
     }
+
+    /// Campos do pedido para a resposta `pending` (nunca vão a evento nem log).
+    fn fields(&self) -> Vec<PendingField> {
+        fn field(key: &str, value: impl Into<String>) -> PendingField {
+            PendingField {
+                key: key.to_string(),
+                value: value.into(),
+            }
+        }
+        match self {
+            Self::Act(ActCall::TypeText { text, alias }) => vec![
+                field("text", text.clone()),
+                field(
+                    "alias",
+                    alias.map(alias_name).unwrap_or("active_window"),
+                ),
+            ],
+            Self::Act(ActCall::Shortcut(shortcut)) => {
+                vec![field("shortcut", shortcut.as_str())]
+            }
+            Self::Act(ActCall::ClickText(text)) => vec![field("text", text.clone())],
+            Self::Act(ActCall::FillField { field: name, value }) => {
+                vec![field("field", name.clone()), field("value", value.clone())]
+            }
+            Self::TmuxSend { target, text } => {
+                let mut out = Vec::with_capacity(2);
+                if let Some(target) = target {
+                    out.push(field("target", target.clone()));
+                }
+                out.push(field("text", text.clone()));
+                out
+            }
+            Self::Task { id, params } => {
+                let mut out = Vec::with_capacity(1 + params.len());
+                out.push(field("task", id.clone()));
+                for (key, value) in params {
+                    out.push(field(key, value.clone()));
+                }
+                out
+            }
+            Self::ReadWorkspace(plan) => match plan.grant {
+                GrantTarget::Workspace(ws, _) | GrantTarget::WorkspaceList(ws) => {
+                    vec![field("workspace", ws.to_string())]
+                }
+                _ => Vec::new(),
+            },
+            Self::RevealWorkspace { ws, .. } => vec![field("workspace", ws.to_string())],
+            Self::ListFolder(key) => vec![field("folder", folder_key_name(*key))],
+            Self::Hypr(_)
+            | Self::ReadScreen(_)
+            | Self::ReadWindow(_)
+            | Self::ReadTmux
+            | Self::ReadPage => Vec::new(),
+        }
+    }
 }
 
 /// Pedido de confirmação pendente: um por vez, de uso único (`take()` sob o mutex).
@@ -220,6 +283,8 @@ struct Pending {
     lang: Lang,
     /// Cancela o temporizador do TTL quando o pedido é resolvido.
     ttl: CancellationToken,
+    /// Instante em que o TTL vence.
+    expires_at: Instant,
 }
 
 struct Inner {
@@ -273,14 +338,17 @@ fn act_audit_name(tool: &str, alias: Option<WindowAlias>) -> String {
 }
 
 /// Nome de auditoria da listagem: só a chave, nunca caminho nem nome de item.
-fn folder_audit_name(key: FolderKey) -> String {
-    let key = match key {
+fn folder_key_name(key: FolderKey) -> &'static str {
+    match key {
         FolderKey::Downloads => "downloads",
         FolderKey::Documents => "documents",
         FolderKey::Desktop => "desktop",
         FolderKey::Pictures => "pictures",
-    };
-    format!("{LIST_FOLDER}:{key}")
+    }
+}
+
+fn folder_audit_name(key: FolderKey) -> String {
+    format!("{LIST_FOLDER}:{}", folder_key_name(key))
 }
 
 fn reveal_name(ws: u8) -> String {
@@ -621,6 +689,14 @@ fn switch_phrase(switch: ModeSwitch, changed: bool, lang: Lang) -> Option<&'stat
     }
 }
 
+/// Fala fixa quando a barra não some da tela a tempo; nunca cita conteúdo.
+fn bar_hide_failed(lang: Lang) -> &'static str {
+    match lang {
+        Lang::PtBr => "Não consegui esconder a barra; nada foi feito.",
+        Lang::EnUs => "I couldn't hide the bar; nothing was done.",
+    }
+}
+
 /// Texto de `GetMode`, `SetMode` e `Status`.
 fn mode_text(mode: Mode) -> String {
     format!("modo: {}", mode.as_str())
@@ -638,6 +714,7 @@ pub struct Daemon {
     desktop: Arc<dyn Desktop>,
     tmux: Arc<dyn Tmux>,
     act: Arc<dyn Act>,
+    bar_surface: Arc<dyn BarSurface>,
     grant: ScreenGrant,
     /// Leitor de workspace (só o `probe`; a leitura passa pelo agente `vision`).
     screen: Arc<dyn Screen>,
@@ -657,7 +734,22 @@ pub struct Daemon {
     process_shutdown: Option<CancellationToken>,
     reload: Arc<tokio::sync::Notify>,
     reloading: std::sync::atomic::AtomicBool,
+    bar_open: AtomicBool,
+    bar_hidden: AtomicBool,
+    bar_actions: AtomicUsize,
+    bar_lock: Mutex<()>,
     next_id: AtomicU64,
+}
+
+/// Restaura a barra ao sair de escopo (sucesso, erro, cancelamento ou timeout).
+struct BarHideGuard<'a> {
+    daemon: &'a Daemon,
+}
+
+impl Drop for BarHideGuard<'_> {
+    fn drop(&mut self) {
+        self.daemon.restore_bar();
+    }
 }
 
 impl Daemon {
@@ -675,6 +767,7 @@ impl Daemon {
             desktop: Arc::new(Unavailable),
             tmux: Arc::new(UnavailableTmux),
             act: Arc::new(UnavailableAct),
+            bar_surface: Arc::new(NoBar),
             grant: ScreenGrant::new(),
             screen: Arc::new(UnavailableScreen),
             window_titles: false,
@@ -694,6 +787,10 @@ impl Daemon {
             process_shutdown: None,
             reload: Arc::new(tokio::sync::Notify::new()),
             reloading: std::sync::atomic::AtomicBool::new(false),
+            bar_open: AtomicBool::new(false),
+            bar_hidden: AtomicBool::new(false),
+            bar_actions: AtomicUsize::new(0),
+            bar_lock: Mutex::new(()),
             next_id: AtomicU64::new(1),
         }
     }
@@ -795,6 +892,131 @@ impl Daemon {
         self.ok(Some(self.overlay_text()))
     }
 
+    fn bar_visible(&self) -> bool {
+        self.bar_open.load(Ordering::SeqCst)
+            && !self.bar_hidden.load(Ordering::SeqCst)
+            && self.bar_actions.load(Ordering::SeqCst) == 0
+    }
+
+    /// `Bar`: abre, fecha ou alterna a barra e publica o estado visível.
+    fn bar(&self, open: Option<bool>) -> Response {
+        let _bar = self.bar_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let open = open.unwrap_or_else(|| !self.bar_open.load(Ordering::SeqCst));
+        self.bar_open.store(open, Ordering::SeqCst);
+        self.emit(Event::Bar {
+            open: self.bar_visible(),
+            hidden: false,
+        });
+        self.ok(None)
+    }
+
+    /// Fecha a barra (usado no reload), emitindo só se ela estava visível.
+    fn close_bar(&self) {
+        let _bar = self.bar_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.bar_open.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        if !self.bar_hidden.load(Ordering::SeqCst) {
+            self.emit(Event::Bar {
+                open: false,
+                hidden: false,
+            });
+        }
+    }
+
+    /// Restaura a barra ao soltar o último guard; não reabre se o usuário a fechou.
+    fn restore_bar(&self) {
+        let _bar = self.bar_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.bar_actions.fetch_sub(1, Ordering::SeqCst) != 1 {
+            return;
+        }
+        self.bar_hidden.store(false, Ordering::SeqCst);
+        if self.bar_open.load(Ordering::SeqCst) {
+            self.emit(Event::Bar {
+                open: true,
+                hidden: false,
+            });
+        }
+    }
+
+    /// Esconde a barra e espera ela sumir da tela; sem barra visível, só segura o guard.
+    async fn hide_bar_for_action(
+        &self,
+        token: &CancellationToken,
+    ) -> Result<Option<BarHideGuard<'_>>, HandsError> {
+        let visible = {
+            let _bar = self.bar_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let visible = self.bar_visible();
+            self.bar_actions.fetch_add(1, Ordering::SeqCst);
+            if visible {
+                self.bar_hidden.store(true, Ordering::SeqCst);
+            }
+            visible
+        };
+        let guard = BarHideGuard { daemon: self };
+        if !visible {
+            return Ok(Some(guard));
+        }
+        self.emit(Event::Bar {
+            open: false,
+            hidden: true,
+        });
+        self.wait_bar_unmapped(token).await?;
+        tokio::select! {
+            _ = token.cancelled() => return Err(HandsError::Cancelled),
+            _ = tokio::time::sleep(BAR_HIDE_SETTLE) => {}
+        }
+        Ok(Some(guard))
+    }
+
+    /// Sonda a barra a cada 50 ms até 1 s, até ela sumir da tela.
+    async fn wait_bar_unmapped(&self, token: &CancellationToken) -> Result<(), HandsError> {
+        let deadline = Instant::now() + BAR_HIDE_TIMEOUT;
+        loop {
+            if token.is_cancelled() {
+                return Err(HandsError::Cancelled);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(HandsError::Timeout);
+            }
+            let mapped = tokio::select! {
+                _ = token.cancelled() => return Err(HandsError::Cancelled),
+                r = tokio::time::timeout(
+                    deadline.saturating_duration_since(now),
+                    self.bar_surface.mapped(token),
+                ) => match r {
+                    Ok(r) => r?,
+                    Err(_) => return Err(HandsError::Timeout),
+                },
+            };
+            if !mapped {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(HandsError::Timeout);
+            }
+            let step = BAR_HIDE_POLL.min(deadline.saturating_duration_since(now));
+            tokio::select! {
+                _ = token.cancelled() => return Err(HandsError::Cancelled),
+                _ = tokio::time::sleep(step) => {}
+            }
+        }
+    }
+
+    /// `BarSend`: mesmo caminho de `send`, recusado fora do modo normal e em frases de controle.
+    fn bar_send(self: &Arc<Self>, text: String) -> Response {
+        debug!("bar_send recebido");
+        if self.intents.find_control(&text).is_some() || self.intents.find_autonomy(&text).is_some() {
+            return self.err("frase de controle não é aceita pela barra");
+        }
+        if self.mode() != Mode::Normal {
+            return self.err(BAR_NORMAL_ONLY);
+        }
+        self.text_turn_with(text, State::Thinking, true, true)
+    }
+
     /// Troca o desktop que executa as intents de janela e workspace (padrão `Unavailable`).
     pub fn with_desktop(mut self, desktop: Arc<dyn Desktop>) -> Self {
         self.desktop = desktop;
@@ -810,6 +1032,12 @@ impl Daemon {
     /// Liga as ações do Grupo A (`wtype`/`ydotool`) usadas depois da confirmação.
     pub fn with_act(mut self, act: Arc<dyn Act>) -> Self {
         self.act = act;
+        self
+    }
+
+    /// Liga a sonda da barra na tela (padrão: nunca mapeada).
+    pub fn with_bar_surface(mut self, bar_surface: Arc<dyn BarSurface>) -> Self {
+        self.bar_surface = bar_surface;
         self
     }
 
@@ -922,7 +1150,19 @@ impl Daemon {
 
     /// Abre um turno saindo de `Idle`. Falha se o assistente estiver ocupado.
     fn begin(&self, to: State) -> Result<Ctx, String> {
+        self.begin_checked(to, false)
+    }
+
+    /// Abre um turno vindo da barra: só em modo normal, conferido no mesmo lock.
+    fn begin_bar(&self, to: State) -> Result<Ctx, String> {
+        self.begin_checked(to, true)
+    }
+
+    fn begin_checked(&self, to: State, normal_only: bool) -> Result<Ctx, String> {
         let mut g = self.lock();
+        if normal_only && g.mode != Mode::Normal {
+            return Err(BAR_NORMAL_ONLY.into());
+        }
         if g.machine.state() != State::Idle {
             return Err(format!(
                 "ocupado ({:?}); use cancel ou listen para interromper",
@@ -1287,6 +1527,7 @@ impl Daemon {
 
     /// Resolve um pedido já retirado com "não" ou resposta incerta, sem executar.
     fn refuse(&self, p: &Pending, answer: Answer) {
+        debug!("pedido de confirmação recusado");
         let status = if answer == Answer::No {
             "denied"
         } else {
@@ -1364,6 +1605,7 @@ impl Daemon {
                 source: req.source,
                 lang: req.lang,
                 ttl: ttl.clone(),
+                expires_at: Instant::now() + self.confirm_ttl,
             });
             self.emit(Event::ConfirmRequest {
                 id,
@@ -1463,6 +1705,18 @@ impl Daemon {
         text: String,
     ) {
         self.emit_step(Step::tmux_send());
+        let hide = match self.hide_bar_for_action(&ctx.token).await {
+            Ok(guard) => guard,
+            Err(HandsError::Cancelled) => {
+                self.action_event(source, name, "dangerous", "cancelled");
+                return;
+            }
+            Err(_) => {
+                self.action_event(source, name, "dangerous", "failed");
+                self.reply(ctx, bar_hide_failed(lang)).await;
+                return;
+            }
+        };
         let tmux: &dyn Tmux = &*self.tmux;
         let result = tokio::select! {
             _ = ctx.token.cancelled() => Err(HandsError::Cancelled),
@@ -1474,6 +1728,7 @@ impl Daemon {
                 Err(_) => Err(HandsError::Timeout),
             },
         };
+        drop(hide);
         match result {
             Ok(SendVerified::Sent(changed)) => {
                 self.action_event(source, name, "dangerous", "executed");
@@ -1508,6 +1763,18 @@ impl Daemon {
     ) {
         let tool = act.tool();
         self.emit_step(act.step());
+        let hide = match self.hide_bar_for_action(&ctx.token).await {
+            Ok(guard) => guard,
+            Err(HandsError::Cancelled) => {
+                self.action_event(source, name, "dangerous", "cancelled");
+                return;
+            }
+            Err(_) => {
+                self.action_event(source, name, "dangerous", "failed");
+                self.reply(ctx, bar_hide_failed(lang)).await;
+                return;
+            }
+        };
         let exec = &*self.act;
         let fut = async {
             match act {
@@ -1528,6 +1795,7 @@ impl Daemon {
                 Err(_) => Err(HandsError::Timeout),
             },
         };
+        drop(hide);
         match result {
             Ok(ActOutcome::Done(verify)) => {
                 self.action_event(source, name, "dangerous", "executed");
@@ -1598,6 +1866,26 @@ impl Daemon {
             tokio::spawn(async move { this.run_confirmed(&ctx, p).await });
         }
         Some(self.ok(None))
+    }
+
+    /// `Request::Pending`: detalhe do pedido atual só para quem perguntou.
+    fn pending(&self) -> Response {
+        let g = self.lock();
+        let Some(p) = g.pending.as_ref() else {
+            return self.err("não há pedido de confirmação pendente");
+        };
+        let remaining = p.expires_at.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return self.err("não há pedido de confirmação pendente");
+        }
+        let ttl_secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+        let name = p.name.split(':').next().unwrap_or(&p.name).to_string();
+        Response::Pending {
+            id: p.id,
+            name,
+            fields: p.kind.fields(),
+            ttl_secs,
+        }
     }
 
     /// `Request::Confirm`: aceita ou recusa o pedido atual (id opcional).
@@ -1843,9 +2131,12 @@ impl Daemon {
             }
             Request::Say { text } => self.text_turn(text, State::Speaking, false),
             Request::Send { text } => self.text_turn(text, State::Thinking, true),
+            Request::Bar { open } => self.bar(open),
+            Request::BarSend { text } => self.bar_send(text),
             Request::Events => Response::Error {
                 message: "events só vale em uma conexão dedicada".into(),
             },
+            Request::Pending => self.pending(),
             Request::Confirm { accept, id } => self.confirm(accept, id),
             Request::TaskRun {
                 id,
@@ -1892,6 +2183,7 @@ impl Daemon {
                 if self.reloading.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     return self.err("já há um recarregamento em andamento");
                 }
+                self.close_bar();
                 self.reload.notify_one();
                 self.ok(Some("recarregando".into()))
             }
@@ -1997,10 +2289,23 @@ impl Daemon {
     }
 
     fn text_turn(self: &Arc<Self>, text: String, first: State, process: bool) -> Response {
+        self.text_turn_with(text, first, process, false)
+    }
+
+    fn text_turn_with(
+        self: &Arc<Self>,
+        text: String,
+        first: State,
+        process: bool,
+        from_bar: bool,
+    ) -> Response {
         if text.trim().is_empty() || text.chars().count() > MAX_TEXT {
             return self.err(format!("texto vazio ou maior que {MAX_TEXT} caracteres"));
         }
-        if process && let Some((intent, switch, lang)) = self.find_switch(&text) {
+        if process
+            && !from_bar
+            && let Some((intent, switch, lang)) = self.find_switch(&text)
+        {
             return self.mode_by_text(text.clone(), intent, switch, lang);
         }
         if process
@@ -2012,7 +2317,12 @@ impl Daemon {
         if process && let Some(resp) = self.answer_by_text(&text) {
             return resp;
         }
-        let ctx = match self.begin(first) {
+        let opened = if from_bar {
+            self.begin_bar(first)
+        } else {
+            self.begin(first)
+        };
+        let ctx = match opened {
             Ok(c) => c,
             Err(e) => return self.err(e),
         };
@@ -2772,11 +3082,21 @@ impl Daemon {
             _ => vision_task(lang, grant),
         };
         let (tool, name, risk) = read_audit(grant);
+        let hide = match self.hide_bar_for_action(&ctx.token).await {
+            Ok(guard) => guard,
+            Err(HandsError::Cancelled) => return,
+            Err(_) => {
+                self.action_event(VISION, &name, risk, "failed");
+                self.reply(ctx, bar_hide_failed(lang)).await;
+                return;
+            }
+        };
         let (result, consumed, restore_failed) = {
             let _grant = self.grant.arm(grant);
             let result = runner.run(VISION, &task, &ctx.token).await;
             (result, self.grant.consumed(), self.grant.restore_failed())
         };
+        drop(hide);
         let failure = if restore_failed {
             vision::restore_failed(lang)
         } else {
@@ -3034,6 +3354,7 @@ impl Daemon {
 
     async fn speak_and_finish(&self, ctx: &Ctx, text: &str) {
         if self.speak(ctx, text).await {
+            tokio::task::yield_now().await;
             self.finish(ctx);
         }
     }
@@ -3185,6 +3506,19 @@ impl Daemon {
                 write,
                 &Event::Overlay {
                     on: self.overlay_on(),
+                },
+            )
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if self.bar_visible()
+            && send(
+                write,
+                &Event::Bar {
+                    open: true,
+                    hidden: false,
                 },
             )
             .await
@@ -3477,6 +3811,60 @@ mod tests {
     #[tokio::test]
     async fn start_task_em_guide_nao_inicia() {
         start_task_nao_inicia(Autonomy::Guide).await;
+    }
+
+    #[test]
+    fn campos_de_pending_tmux_send() {
+        let com_alvo = PendingKind::TmuxSend {
+            target: Some("%1".into()),
+            text: "olá painel".into(),
+        };
+        let fields: Vec<(String, String)> = com_alvo
+            .fields()
+            .into_iter()
+            .map(|f| (f.key, f.value))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                ("target".to_string(), "%1".to_string()),
+                ("text".to_string(), "olá painel".to_string())
+            ]
+        );
+        let sem_alvo = PendingKind::TmuxSend {
+            target: None,
+            text: "sem alvo".into(),
+        };
+        let fields: Vec<(String, String)> = sem_alvo
+            .fields()
+            .into_iter()
+            .map(|f| (f.key, f.value))
+            .collect();
+        assert_eq!(fields, [("text".to_string(), "sem alvo".to_string())]);
+    }
+
+    #[test]
+    fn campos_de_pending_tarefa() {
+        let kind = PendingKind::Task {
+            id: "buscar".into(),
+            params: BTreeMap::from([
+                ("limite".to_string(), "5".to_string()),
+                ("termo".to_string(), "abc".to_string()),
+            ]),
+        };
+        let fields: Vec<(String, String)> = kind
+            .fields()
+            .into_iter()
+            .map(|f| (f.key, f.value))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                ("task".to_string(), "buscar".to_string()),
+                ("limite".to_string(), "5".to_string()),
+                ("termo".to_string(), "abc".to_string())
+            ]
+        );
     }
 
     struct RecordExec {
@@ -4789,6 +5177,784 @@ allow_remote_sensitive = true
                 falas.iter().any(|f| f.contains("Há um arquivo")),
                 "{falas:?}"
             );
+        }
+    }
+
+    /// Frente barra: esconder a barra antes de agir ou capturar (CA15, CA16, CA17).
+    mod barra {
+        use super::*;
+        use omasky_hands::act::Verify;
+        use omasky_hands::bar::BarSurface;
+        use omasky_hands::guard::{ScreenBlocked, ScreenGuard};
+        use omasky_hands::screen::{ScreenTarget as HandsScreenTarget};
+        use omasky_hands::tmux::Tmux;
+        use std::sync::atomic::AtomicUsize;
+
+        enum ProbeMode {
+            UnmappedAfterTrue,
+            Stuck,
+            Error,
+        }
+
+        struct ProbeBar {
+            mode: ProbeMode,
+            calls: AtomicUsize,
+            log: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl ProbeBar {
+            fn new(mode: ProbeMode, log: Arc<Mutex<Vec<String>>>) -> Arc<Self> {
+                Arc::new(Self {
+                    mode,
+                    calls: AtomicUsize::new(0),
+                    log,
+                })
+            }
+
+            fn calls(&self) -> usize {
+                self.calls.load(Ordering::SeqCst)
+            }
+        }
+
+        #[async_trait]
+        impl BarSurface for ProbeBar {
+            async fn mapped(&self, _token: &CancellationToken) -> Result<bool, HandsError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                match self.mode {
+                    ProbeMode::UnmappedAfterTrue if n == 1 => {
+                        self.log.lock().unwrap().push("probe:true".into());
+                        Ok(true)
+                    }
+                    ProbeMode::UnmappedAfterTrue => {
+                        self.log.lock().unwrap().push("probe:false".into());
+                        Ok(false)
+                    }
+                    ProbeMode::Stuck => {
+                        self.log.lock().unwrap().push("probe:true".into());
+                        Ok(true)
+                    }
+                    ProbeMode::Error => Err(HandsError::Failed("sonda da barra falhou".into())),
+                }
+            }
+        }
+
+        struct ProbeAct {
+            calls: AtomicUsize,
+            log: Arc<Mutex<Vec<String>>>,
+            rx: Mutex<Option<broadcast::Receiver<Event>>>,
+            seen: Mutex<Vec<Event>>,
+        }
+
+        impl ProbeAct {
+            fn new(log: Arc<Mutex<Vec<String>>>) -> Arc<Self> {
+                Arc::new(Self {
+                    calls: AtomicUsize::new(0),
+                    log,
+                    rx: Mutex::new(None),
+                    seen: Mutex::new(Vec::new()),
+                })
+            }
+
+            fn watch(&self, rx: broadcast::Receiver<Event>) {
+                *self.rx.lock().unwrap() = Some(rx);
+            }
+
+            fn calls(&self) -> usize {
+                self.calls.load(Ordering::SeqCst)
+            }
+
+            fn seen(&self) -> Vec<Event> {
+                self.seen.lock().unwrap().clone()
+            }
+
+            fn record(&self) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.log.lock().unwrap().push("act".into());
+                let mut guard = self.rx.lock().unwrap();
+                if let Some(rx) = guard.as_mut() {
+                    while let Ok(e) = rx.try_recv() {
+                        self.seen.lock().unwrap().push(e);
+                    }
+                }
+            }
+        }
+
+        #[async_trait]
+        impl Act for ProbeAct {
+            async fn type_text(
+                &self,
+                _text: &str,
+                _alias: Option<WindowAlias>,
+                _token: &CancellationToken,
+            ) -> Result<ActOutcome, HandsError> {
+                self.record();
+                Ok(ActOutcome::Done(Verify::Confirmed))
+            }
+
+            async fn send_shortcut(
+                &self,
+                _shortcut: Shortcut,
+                _token: &CancellationToken,
+            ) -> Result<ActOutcome, HandsError> {
+                self.record();
+                Ok(ActOutcome::Done(Verify::Confirmed))
+            }
+
+            async fn click_text(
+                &self,
+                _text: &str,
+                _token: &CancellationToken,
+            ) -> Result<ActOutcome, HandsError> {
+                self.record();
+                Ok(ActOutcome::Done(Verify::Confirmed))
+            }
+
+            async fn fill_field(
+                &self,
+                _field: &str,
+                _value: &str,
+                _token: &CancellationToken,
+            ) -> Result<ActOutcome, HandsError> {
+                self.record();
+                Ok(ActOutcome::Done(Verify::Confirmed))
+            }
+        }
+
+        struct ProbeScreen {
+            captures: AtomicUsize,
+        }
+
+        impl ProbeScreen {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    captures: AtomicUsize::new(0),
+                })
+            }
+
+            fn captures(&self) -> usize {
+                self.captures.load(Ordering::SeqCst)
+            }
+        }
+
+        #[async_trait]
+        impl Screen for ProbeScreen {
+            async fn read(
+                &self,
+                _target: HandsScreenTarget,
+                _token: &CancellationToken,
+            ) -> Result<String, HandsError> {
+                self.captures.fetch_add(1, Ordering::SeqCst);
+                Ok("texto da tela".into())
+            }
+        }
+
+        struct AllowGuard;
+
+        #[async_trait]
+        impl ScreenGuard for AllowGuard {
+            async fn check(&self, _token: &CancellationToken) -> Result<(), ScreenBlocked> {
+                Ok(())
+            }
+        }
+
+        const PROVIDERS_REMOTE: &str = r#"
+[providers.p]
+name = "P"
+protocol = "openai-chat"
+base_url = "http://remote.example/v1"
+default_model = "m"
+tools = true
+"#;
+
+        const AGENTS_VISION: &str = r#"
+[agents.orchestrator]
+provider = "p"
+allowed_tools = []
+
+[agents.vision]
+provider = "p"
+allowed_tools = ["read_screen"]
+allow_remote_sensitive = true
+"#;
+
+        fn daemon_with_bar(probe: Arc<dyn BarSurface>, act: Arc<dyn Act>) -> Arc<Daemon> {
+            let daemon = Arc::new(
+                Daemon::new(
+                    Config::default(),
+                    Arc::new(FakeStt),
+                    Arc::new(FakeTts),
+                    Arc::new(FakeExec),
+                )
+                .with_act(act)
+                .with_bar_surface(probe),
+            );
+            daemon.set_autonomy_for_test(Autonomy::Confirm);
+            daemon
+        }
+
+        fn daemon_with_vision(probe: Arc<dyn BarSurface>, screen: Arc<ProbeScreen>) -> Arc<Daemon> {
+            let llm = CountingLlm::new(vec![
+                llm_tool_calls(&[("s1", "read_screen", json!({"target": "screen"}))]),
+                llm_text("Resumo da tela."),
+            ]);
+            let grant = ScreenGrant::new();
+            let host = DesktopHost::new(Registry::builtin(), ReadTools::new(Discovery::default()))
+                .with_guard(Arc::new(AllowGuard))
+                .with_screen(screen.clone(), grant.clone());
+            let agents: AgentsFile = toml::from_str(AGENTS_VISION).unwrap();
+            let providers: ProvidersFile = toml::from_str(PROVIDERS_REMOTE).unwrap();
+            let mut clients: BTreeMap<String, Arc<dyn LlmProvider>> = BTreeMap::new();
+            clients.insert("p".into(), llm);
+            let runner = Arc::new(Runner::new(agents, providers, clients, Arc::new(host)));
+            let daemon = Arc::new(
+                Daemon::new(
+                    Config::default(),
+                    Arc::new(FakeStt),
+                    Arc::new(FakeTts),
+                    Arc::new(FakeExec),
+                )
+                .with_runner(runner)
+                .with_vision(grant)
+                .with_workspace(screen, false)
+                .with_bar_surface(probe),
+            );
+            daemon.set_autonomy_for_test(Autonomy::Confirm);
+            daemon
+        }
+
+        async fn espera_idle(daemon: &Arc<Daemon>) {
+            for _ in 0..600 {
+                if daemon.state() == State::Idle {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("estado esperado Idle, atual {:?}", daemon.state());
+        }
+
+        async fn pedir_confirmacao(daemon: &Arc<Daemon>, frase: &str) {
+            let ctx = daemon.begin(State::Thinking).unwrap();
+            daemon.process(ctx, frase.into()).await;
+            assert_eq!(daemon.state(), State::Confirming);
+            assert!(
+                matches!(daemon.confirm(true, None), Response::Ok { .. }),
+                "confirm deveria ser aceito"
+            );
+        }
+
+        fn bar_events(eventos: &[Event]) -> Vec<bool> {
+            eventos
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Bar { open, .. } => Some(*open),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        // T15 (CA15)
+        #[tokio::test]
+        async fn t15_barra_aberta_so_age_depois_de_esconder_e_restaura() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let probe = ProbeBar::new(ProbeMode::UnmappedAfterTrue, log.clone());
+            let act = ProbeAct::new(log.clone());
+            let daemon = daemon_with_bar(probe.clone(), act.clone());
+            daemon.bar(Some(true));
+            let mut rx = daemon.events.subscribe();
+            act.watch(daemon.events.subscribe());
+
+            pedir_confirmacao(&daemon, "digite ola").await;
+            espera_idle(&daemon).await;
+
+            assert_eq!(act.calls(), 1, "Act deveria rodar uma vez");
+            {
+                let l = log.lock().unwrap();
+                let sonda_false = l
+                    .iter()
+                    .position(|s| s == "probe:false")
+                    .unwrap_or_else(|| panic!("sonda não devolveu false: {l:?}"));
+                let act_pos = l
+                    .iter()
+                    .position(|s| s == "act")
+                    .unwrap_or_else(|| panic!("Act não foi chamado: {l:?}"));
+                assert!(
+                    sonda_false < act_pos,
+                    "Act rodou antes da sonda devolver false: {l:?}"
+                );
+            }
+
+            let vistos = act.seen();
+            assert!(
+                vistos.iter().any(|e| matches!(
+                    e,
+                    Event::Bar {
+                        open: false,
+                        hidden: true
+                    }
+                )),
+                "Act não viu Event::Bar{{open:false,hidden:true}} antes de rodar: {vistos:?}"
+            );
+            assert!(
+                !vistos
+                    .iter()
+                    .any(|e| matches!(e, Event::Bar { open: true, .. })),
+                "barra restaurada antes do Act: {vistos:?}"
+            );
+
+            let eventos = drain_events(&mut rx);
+            assert_eq!(
+                bar_events(&eventos),
+                vec![false, true],
+                "eventos da barra: {eventos:?}"
+            );
+            assert!(daemon.bar_visible(), "a barra deveria voltar visível");
+        }
+
+        // T16 (CA16)
+        #[tokio::test]
+        async fn t16_sonda_travada_ou_com_erro_nao_chama_act_e_restaura_barra() {
+            for (nome, modo, exige_espera) in [
+                ("sempre true", ProbeMode::Stuck, true),
+                ("erro", ProbeMode::Error, false),
+            ] {
+                let log = Arc::new(Mutex::new(Vec::new()));
+                let probe = ProbeBar::new(modo, log.clone());
+                let act = ProbeAct::new(log.clone());
+                let daemon = daemon_with_bar(probe.clone(), act.clone());
+                daemon.bar(Some(true));
+                let mut rx = daemon.events.subscribe();
+                let inicio = Instant::now();
+                pedir_confirmacao(&daemon, "digite ola").await;
+                espera_idle(&daemon).await;
+                let decorrido = inicio.elapsed();
+
+                assert_eq!(act.calls(), 0, "{nome}: Act foi chamado");
+                assert!(probe.calls() > 0, "{nome}: a sonda não foi consultada");
+                if exige_espera {
+                    assert!(
+                        decorrido >= Duration::from_millis(900),
+                        "{nome}: desistiu cedo demais ({decorrido:?})"
+                    );
+                }
+
+                let eventos = drain_events(&mut rx);
+                assert!(
+                    eventos.iter().any(|e| matches!(
+                        e,
+                        Event::Action { name, status, .. }
+                            if name == "type_text" && status == "failed"
+                    )),
+                    "{nome}: sem Action failed em {eventos:?}"
+                );
+                assert_eq!(
+                    bar_events(&eventos),
+                    vec![false, true],
+                    "{nome}: eventos da barra: {eventos:?}"
+                );
+            }
+        }
+
+        struct SlowAct {
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+
+        impl SlowAct {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    started: tokio::sync::Notify::new(),
+                    release: tokio::sync::Notify::new(),
+                })
+            }
+        }
+
+        #[async_trait]
+        impl Act for SlowAct {
+            async fn type_text(
+                &self,
+                _text: &str,
+                _alias: Option<WindowAlias>,
+                _token: &CancellationToken,
+            ) -> Result<ActOutcome, HandsError> {
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(ActOutcome::Done(Verify::Confirmed))
+            }
+
+            async fn send_shortcut(
+                &self,
+                _shortcut: Shortcut,
+                _token: &CancellationToken,
+            ) -> Result<ActOutcome, HandsError> {
+                Ok(ActOutcome::Done(Verify::Confirmed))
+            }
+
+            async fn click_text(
+                &self,
+                _text: &str,
+                _token: &CancellationToken,
+            ) -> Result<ActOutcome, HandsError> {
+                Ok(ActOutcome::Done(Verify::Confirmed))
+            }
+
+            async fn fill_field(
+                &self,
+                _field: &str,
+                _value: &str,
+                _token: &CancellationToken,
+            ) -> Result<ActOutcome, HandsError> {
+                Ok(ActOutcome::Done(Verify::Confirmed))
+            }
+        }
+
+        struct SlowScreen {
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+
+        impl SlowScreen {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    started: tokio::sync::Notify::new(),
+                    release: tokio::sync::Notify::new(),
+                })
+            }
+        }
+
+        #[async_trait]
+        impl Screen for SlowScreen {
+            async fn read(
+                &self,
+                _target: HandsScreenTarget,
+                _token: &CancellationToken,
+            ) -> Result<String, HandsError> {
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok("texto da tela".into())
+            }
+        }
+
+        fn daemon_with_vision_slow(
+            probe: Arc<dyn BarSurface>,
+            screen: Arc<SlowScreen>,
+        ) -> Arc<Daemon> {
+            let llm = CountingLlm::new(vec![
+                llm_tool_calls(&[("s1", "read_screen", json!({"target": "screen"}))]),
+                llm_text("Resumo da tela."),
+            ]);
+            let grant = ScreenGrant::new();
+            let screen: Arc<dyn Screen> = screen;
+            let host = DesktopHost::new(Registry::builtin(), ReadTools::new(Discovery::default()))
+                .with_guard(Arc::new(AllowGuard))
+                .with_screen(screen.clone(), grant.clone());
+            let agents: AgentsFile = toml::from_str(AGENTS_VISION).unwrap();
+            let providers: ProvidersFile = toml::from_str(PROVIDERS_REMOTE).unwrap();
+            let mut clients: BTreeMap<String, Arc<dyn LlmProvider>> = BTreeMap::new();
+            clients.insert("p".into(), llm);
+            let runner = Arc::new(Runner::new(agents, providers, clients, Arc::new(host)));
+            let daemon = Arc::new(
+                Daemon::new(
+                    Config::default(),
+                    Arc::new(FakeStt),
+                    Arc::new(FakeTts),
+                    Arc::new(FakeExec),
+                )
+                .with_runner(runner)
+                .with_vision(grant)
+                .with_workspace(screen, false)
+                .with_bar_surface(probe),
+            );
+            daemon.set_autonomy_for_test(Autonomy::Confirm);
+            daemon
+        }
+
+        #[tokio::test]
+        async fn barra_aberta_durante_act_lento_so_aparece_depois() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let probe = ProbeBar::new(ProbeMode::UnmappedAfterTrue, log.clone());
+            let act = SlowAct::new();
+            let daemon = daemon_with_bar(probe, act.clone());
+            let mut rx = daemon.events.subscribe();
+
+            pedir_confirmacao(&daemon, "digite ola").await;
+            tokio::time::timeout(Duration::from_secs(1), act.started.notified())
+                .await
+                .expect("Act lento não começou");
+            assert!(matches!(daemon.bar(Some(true)), Response::Ok { .. }));
+
+            let durante = drain_events(&mut rx);
+            assert!(
+                !bar_events(&durante).contains(&true),
+                "a barra abriu durante o Act: {durante:?}"
+            );
+
+            act.release.notify_one();
+            espera_idle(&daemon).await;
+            let depois = drain_events(&mut rx);
+            assert_eq!(
+                bar_events(&depois),
+                vec![true],
+                "a barra deveria abrir ao soltar o guard: {depois:?}"
+            );
+            assert!(daemon.bar_visible(), "a barra deveria ficar visível");
+        }
+
+        #[tokio::test]
+        async fn barra_aberta_durante_captura_lenta_so_aparece_depois() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let probe = ProbeBar::new(ProbeMode::UnmappedAfterTrue, log.clone());
+            let screen = SlowScreen::new();
+            let daemon = daemon_with_vision_slow(probe, screen.clone());
+            let mut rx = daemon.events.subscribe();
+
+            pedir_confirmacao(&daemon, "leia a tela").await;
+            tokio::time::timeout(Duration::from_secs(1), screen.started.notified())
+                .await
+                .expect("captura lenta não começou");
+            assert!(matches!(daemon.bar(Some(true)), Response::Ok { .. }));
+
+            let durante = drain_events(&mut rx);
+            assert!(
+                !bar_events(&durante).contains(&true),
+                "a barra abriu durante a captura: {durante:?}"
+            );
+
+            screen.release.notify_one();
+            espera_idle(&daemon).await;
+            let depois = drain_events(&mut rx);
+            assert_eq!(
+                bar_events(&depois),
+                vec![true],
+                "a barra deveria abrir ao soltar o guard: {depois:?}"
+            );
+            assert!(daemon.bar_visible(), "a barra deveria ficar visível");
+        }
+
+        // T17 (CA17)
+        #[tokio::test]
+        async fn t17_sonda_travada_ou_com_erro_nao_captura_tela() {
+            for (nome, modo) in [
+                ("sempre true", ProbeMode::Stuck),
+                ("erro", ProbeMode::Error),
+            ] {
+                let log = Arc::new(Mutex::new(Vec::new()));
+                let probe = ProbeBar::new(modo, log.clone());
+                let screen = ProbeScreen::new();
+                let daemon = daemon_with_vision(probe.clone(), screen.clone());
+                daemon.bar(Some(true));
+                let mut rx = daemon.events.subscribe();
+
+                pedir_confirmacao(&daemon, "leia a tela").await;
+                espera_idle(&daemon).await;
+
+                assert_eq!(screen.captures(), 0, "{nome}: Screen foi chamada");
+                let eventos = drain_events(&mut rx);
+                assert_eq!(
+                    bar_events(&eventos),
+                    vec![false, true],
+                    "{nome}: eventos da barra: {eventos:?}"
+                );
+            }
+        }
+
+        struct FakeTmux {
+            sends: AtomicUsize,
+            log: Arc<Mutex<Vec<String>>>,
+            rx: Mutex<Option<broadcast::Receiver<Event>>>,
+            seen: Mutex<Vec<Event>>,
+        }
+
+        impl FakeTmux {
+            fn new(log: Arc<Mutex<Vec<String>>>) -> Arc<Self> {
+                Arc::new(Self {
+                    sends: AtomicUsize::new(0),
+                    log,
+                    rx: Mutex::new(None),
+                    seen: Mutex::new(Vec::new()),
+                })
+            }
+
+            fn watch(&self, rx: broadcast::Receiver<Event>) {
+                *self.rx.lock().unwrap() = Some(rx);
+            }
+
+            fn record(&self, what: &str) {
+                self.log.lock().unwrap().push(what.into());
+                let mut guard = self.rx.lock().unwrap();
+                if let Some(rx) = guard.as_mut() {
+                    while let Ok(e) = rx.try_recv() {
+                        self.seen.lock().unwrap().push(e);
+                    }
+                }
+            }
+
+            fn sends(&self) -> usize {
+                self.sends.load(Ordering::SeqCst)
+            }
+
+            fn seen(&self) -> Vec<Event> {
+                self.seen.lock().unwrap().clone()
+            }
+        }
+
+        #[async_trait]
+        impl Tmux for FakeTmux {
+            async fn capture(
+                &self,
+                _target: Option<&str>,
+                _lines: u16,
+                _token: &CancellationToken,
+            ) -> Result<String, HandsError> {
+                self.record("tmux:capture");
+                Ok("painel".into())
+            }
+
+            async fn send(
+                &self,
+                _target: Option<&str>,
+                _text: &str,
+                _token: &CancellationToken,
+            ) -> Result<(), HandsError> {
+                self.record("tmux:send");
+                self.sends.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        const AGENTS_TMUX: &str = r#"
+[agents.orchestrator]
+provider = "p"
+max_tool_calls = 3
+timeout_secs = 5
+allowed_tools = ["delegate_agent"]
+
+[agents.desktop]
+provider = "p"
+max_tool_calls = 3
+timeout_secs = 5
+allowed_tools = ["tmux_send"]
+"#;
+
+        fn daemon_with_tmux(
+            probe: Arc<dyn BarSurface>,
+            log: Arc<Mutex<Vec<String>>>,
+        ) -> (Arc<Daemon>, Arc<FakeTmux>) {
+            let llm = CountingLlm::new(vec![
+                llm_tool_calls(&[(
+                    "c1",
+                    "delegate_agent",
+                    json!({"agent": "desktop", "task": "envie ola ao tmux"}),
+                )]),
+                llm_tool_calls(&[(
+                    "c2",
+                    "tmux_send",
+                    json!({"target": "%1", "text": "ola"}),
+                )]),
+                llm_text("pedido"),
+                llm_text("pronto"),
+            ]);
+            let host: Arc<dyn ToolHost> = Arc::new(DesktopHost::new(
+                Registry::builtin(),
+                ReadTools::new(Discovery::default()),
+            ));
+            let runner = runner_with(llm, AGENTS_TMUX, host);
+            let tmux = FakeTmux::new(log);
+            let daemon = Daemon::new(
+                Config::default(),
+                Arc::new(FakeStt),
+                Arc::new(FakeTts),
+                Arc::new(FakeExec),
+            )
+            .with_runner(runner)
+            .with_tmux(tmux.clone())
+            .with_bar_surface(probe);
+            daemon.set_autonomy_for_test(Autonomy::Confirm);
+            (Arc::new(daemon), tmux)
+        }
+
+        #[tokio::test]
+        async fn tmux_send_esconde_barra_antes_e_restaura() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let probe = ProbeBar::new(ProbeMode::UnmappedAfterTrue, log.clone());
+            let (daemon, tmux) = daemon_with_tmux(probe.clone(), log.clone());
+            daemon.bar(Some(true));
+            tmux.watch(daemon.events.subscribe());
+            let mut rx = daemon.events.subscribe();
+
+            pedir_confirmacao(&daemon, "envie ola ao tmux").await;
+            espera_idle(&daemon).await;
+
+            assert_eq!(tmux.sends(), 1, "tmux deveria ter enviado uma vez");
+            {
+                let l = log.lock().unwrap();
+                let sonda_false = l
+                    .iter()
+                    .position(|s| s == "probe:false")
+                    .unwrap_or_else(|| panic!("sonda não devolveu false: {l:?}"));
+                let tmux_pos = l
+                    .iter()
+                    .position(|s| s == "tmux:capture")
+                    .unwrap_or_else(|| panic!("tmux não foi chamado: {l:?}"));
+                assert!(
+                    sonda_false < tmux_pos,
+                    "tmux rodou antes da sonda devolver false: {l:?}"
+                );
+            }
+            let vistos = tmux.seen();
+            assert!(
+                vistos.iter().any(|e| matches!(
+                    e,
+                    Event::Bar {
+                        open: false,
+                        hidden: true
+                    }
+                )),
+                "tmux não viu Event::Bar{{open:false,hidden:true}} antes de rodar: {vistos:?}"
+            );
+            assert!(
+                !vistos
+                    .iter()
+                    .any(|e| matches!(e, Event::Bar { open: true, .. })),
+                "barra restaurada antes do tmux: {vistos:?}"
+            );
+
+            let eventos = drain_events(&mut rx);
+            assert_eq!(
+                bar_events(&eventos),
+                vec![false, true],
+                "eventos da barra: {eventos:?}"
+            );
+            assert!(daemon.bar_visible(), "a barra deveria voltar visível");
+        }
+
+        #[tokio::test]
+        async fn tmux_send_nao_envia_se_sonda_travar_ou_der_erro() {
+            for (nome, modo) in [
+                ("sempre true", ProbeMode::Stuck),
+                ("erro", ProbeMode::Error),
+            ] {
+                let log = Arc::new(Mutex::new(Vec::new()));
+                let probe = ProbeBar::new(modo, log.clone());
+                let (daemon, tmux) = daemon_with_tmux(probe.clone(), log.clone());
+                daemon.bar(Some(true));
+                let mut rx = daemon.events.subscribe();
+
+                pedir_confirmacao(&daemon, "envie ola ao tmux").await;
+                espera_idle(&daemon).await;
+
+                assert_eq!(tmux.sends(), 0, "{nome}: tmux recebeu envio");
+                assert!(probe.calls() > 0, "{nome}: a sonda não foi consultada");
+                let eventos = drain_events(&mut rx);
+                assert_eq!(
+                    bar_events(&eventos),
+                    vec![false, true],
+                    "{nome}: eventos da barra: {eventos:?}"
+                );
+                assert!(
+                    daemon.bar_visible(),
+                    "{nome}: a barra deveria voltar visível"
+                );
+            }
         }
     }
 }

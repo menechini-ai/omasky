@@ -16,6 +16,8 @@ if shutil.which("quickshell") is None:
     raise SystemExit("quickshell is not installed; the overlay's logic cannot be checked")
 for script in ("fake-omasky.sh", "fake-hyprctl.sh"):
     assert os.access(TESTS / script, os.X_OK), f"tests/{script} is not executable"
+if not (OVERLAY / "BarModel.js").exists():
+    raise SystemExit("BarModel.js is missing: T10, T11, T14, T18 and T19 cannot run")
 
 env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
 for name in ("WAYLAND_DISPLAY", "DISPLAY", "QT_QPA_PLATFORMTHEME"):
@@ -48,6 +50,16 @@ EXPECTED_TESTS = [
     "orb_e_caption_carregam_em_cada_estado_sem_erro",
     "foco_de_workspace_emite_passo_antes_da_resposta",
     "intent_do_usuario_emite_passo_generico",
+    "bar_guarda_legendas_e_limpa_ao_fechar",
+    "bar_confirmar_e_cancelar_usam_o_id_exibido",
+    "bar_foco_so_em_idle_ou_interrupted",
+    "bar_quebra_linha_e_bidi_visiveis",
+    "bar_texto_invisivel_e_controle_visiveis",
+    "bar_permitir_so_apos_pending_com_mesmo_id",
+    "bar_textos_pt_e_en_tem_as_mesmas_chaves",
+    "bar_ocultacao_temporaria_preserva_conteudo",
+    "bar_fechada_ignora_legendas",
+    "bar_traduz_pedido_e_mantem_conteudo_cru",
 ]
 EXPECTED_HYPR = ["-j monitors", "-j monitors", "-j clients", "-j activewindow", "-j monitors"]
 fixture_lines = [l for l in (TESTS / "events.jsonl").read_text().splitlines() if l.strip()]
@@ -60,7 +72,7 @@ with tempfile.TemporaryDirectory(prefix="omasky-overlay-") as directory:
     fake.mkdir()
     shutil.copy(TESTS / "qml/shell.qml", harness / "shell.qml")
     for name in ("Feed.qml", "Model.js", "Geometry.js", "Theme.js",
-                 "Orb.qml", "Caption.qml", "Captions.qml"):
+                 "Orb.qml", "Caption.qml", "Captions.qml", "BarModel.js"):
         shutil.copy(OVERLAY / name, harness / name)
     runtime = root / "runtime"
     runtime.mkdir(mode=0o700)
