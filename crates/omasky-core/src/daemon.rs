@@ -5187,6 +5187,7 @@ allow_remote_sensitive = true
         use omasky_hands::bar::BarSurface;
         use omasky_hands::guard::{ScreenBlocked, ScreenGuard};
         use omasky_hands::screen::{ScreenTarget as HandsScreenTarget};
+        use omasky_hands::tmux::Tmux;
         use std::sync::atomic::AtomicUsize;
 
         enum ProbeMode {
@@ -5752,6 +5753,206 @@ allow_remote_sensitive = true
                     bar_events(&eventos),
                     vec![false, true],
                     "{nome}: eventos da barra: {eventos:?}"
+                );
+            }
+        }
+
+        struct FakeTmux {
+            sends: AtomicUsize,
+            log: Arc<Mutex<Vec<String>>>,
+            rx: Mutex<Option<broadcast::Receiver<Event>>>,
+            seen: Mutex<Vec<Event>>,
+        }
+
+        impl FakeTmux {
+            fn new(log: Arc<Mutex<Vec<String>>>) -> Arc<Self> {
+                Arc::new(Self {
+                    sends: AtomicUsize::new(0),
+                    log,
+                    rx: Mutex::new(None),
+                    seen: Mutex::new(Vec::new()),
+                })
+            }
+
+            fn watch(&self, rx: broadcast::Receiver<Event>) {
+                *self.rx.lock().unwrap() = Some(rx);
+            }
+
+            fn record(&self, what: &str) {
+                self.log.lock().unwrap().push(what.into());
+                let mut guard = self.rx.lock().unwrap();
+                if let Some(rx) = guard.as_mut() {
+                    while let Ok(e) = rx.try_recv() {
+                        self.seen.lock().unwrap().push(e);
+                    }
+                }
+            }
+
+            fn sends(&self) -> usize {
+                self.sends.load(Ordering::SeqCst)
+            }
+
+            fn seen(&self) -> Vec<Event> {
+                self.seen.lock().unwrap().clone()
+            }
+        }
+
+        #[async_trait]
+        impl Tmux for FakeTmux {
+            async fn capture(
+                &self,
+                _target: Option<&str>,
+                _lines: u16,
+                _token: &CancellationToken,
+            ) -> Result<String, HandsError> {
+                self.record("tmux:capture");
+                Ok("painel".into())
+            }
+
+            async fn send(
+                &self,
+                _target: Option<&str>,
+                _text: &str,
+                _token: &CancellationToken,
+            ) -> Result<(), HandsError> {
+                self.record("tmux:send");
+                self.sends.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        const AGENTS_TMUX: &str = r#"
+[agents.orchestrator]
+provider = "p"
+max_tool_calls = 3
+timeout_secs = 5
+allowed_tools = ["delegate_agent"]
+
+[agents.desktop]
+provider = "p"
+max_tool_calls = 3
+timeout_secs = 5
+allowed_tools = ["tmux_send"]
+"#;
+
+        fn daemon_with_tmux(
+            probe: Arc<dyn BarSurface>,
+            log: Arc<Mutex<Vec<String>>>,
+        ) -> (Arc<Daemon>, Arc<FakeTmux>) {
+            let llm = CountingLlm::new(vec![
+                llm_tool_calls(&[(
+                    "c1",
+                    "delegate_agent",
+                    json!({"agent": "desktop", "task": "envie ola ao tmux"}),
+                )]),
+                llm_tool_calls(&[(
+                    "c2",
+                    "tmux_send",
+                    json!({"target": "%1", "text": "ola"}),
+                )]),
+                llm_text("pedido"),
+                llm_text("pronto"),
+            ]);
+            let host: Arc<dyn ToolHost> = Arc::new(DesktopHost::new(
+                Registry::builtin(),
+                ReadTools::new(Discovery::default()),
+            ));
+            let runner = runner_with(llm, AGENTS_TMUX, host);
+            let tmux = FakeTmux::new(log);
+            let daemon = Daemon::new(
+                Config::default(),
+                Arc::new(FakeStt),
+                Arc::new(FakeTts),
+                Arc::new(FakeExec),
+            )
+            .with_runner(runner)
+            .with_tmux(tmux.clone())
+            .with_bar_surface(probe);
+            daemon.set_autonomy_for_test(Autonomy::Confirm);
+            (Arc::new(daemon), tmux)
+        }
+
+        #[tokio::test]
+        async fn tmux_send_esconde_barra_antes_e_restaura() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let probe = ProbeBar::new(ProbeMode::UnmappedAfterTrue, log.clone());
+            let (daemon, tmux) = daemon_with_tmux(probe.clone(), log.clone());
+            daemon.bar(Some(true));
+            tmux.watch(daemon.events.subscribe());
+            let mut rx = daemon.events.subscribe();
+
+            pedir_confirmacao(&daemon, "envie ola ao tmux").await;
+            espera_idle(&daemon).await;
+
+            assert_eq!(tmux.sends(), 1, "tmux deveria ter enviado uma vez");
+            {
+                let l = log.lock().unwrap();
+                let sonda_false = l
+                    .iter()
+                    .position(|s| s == "probe:false")
+                    .unwrap_or_else(|| panic!("sonda não devolveu false: {l:?}"));
+                let tmux_pos = l
+                    .iter()
+                    .position(|s| s == "tmux:capture")
+                    .unwrap_or_else(|| panic!("tmux não foi chamado: {l:?}"));
+                assert!(
+                    sonda_false < tmux_pos,
+                    "tmux rodou antes da sonda devolver false: {l:?}"
+                );
+            }
+            let vistos = tmux.seen();
+            assert!(
+                vistos.iter().any(|e| matches!(
+                    e,
+                    Event::Bar {
+                        open: false,
+                        hidden: true
+                    }
+                )),
+                "tmux não viu Event::Bar{{open:false,hidden:true}} antes de rodar: {vistos:?}"
+            );
+            assert!(
+                !vistos
+                    .iter()
+                    .any(|e| matches!(e, Event::Bar { open: true, .. })),
+                "barra restaurada antes do tmux: {vistos:?}"
+            );
+
+            let eventos = drain_events(&mut rx);
+            assert_eq!(
+                bar_events(&eventos),
+                vec![false, true],
+                "eventos da barra: {eventos:?}"
+            );
+            assert!(daemon.bar_visible(), "a barra deveria voltar visível");
+        }
+
+        #[tokio::test]
+        async fn tmux_send_nao_envia_se_sonda_travar_ou_der_erro() {
+            for (nome, modo) in [
+                ("sempre true", ProbeMode::Stuck),
+                ("erro", ProbeMode::Error),
+            ] {
+                let log = Arc::new(Mutex::new(Vec::new()));
+                let probe = ProbeBar::new(modo, log.clone());
+                let (daemon, tmux) = daemon_with_tmux(probe.clone(), log.clone());
+                daemon.bar(Some(true));
+                let mut rx = daemon.events.subscribe();
+
+                pedir_confirmacao(&daemon, "envie ola ao tmux").await;
+                espera_idle(&daemon).await;
+
+                assert_eq!(tmux.sends(), 0, "{nome}: tmux recebeu envio");
+                assert!(probe.calls() > 0, "{nome}: a sonda não foi consultada");
+                let eventos = drain_events(&mut rx);
+                assert_eq!(
+                    bar_events(&eventos),
+                    vec![false, true],
+                    "{nome}: eventos da barra: {eventos:?}"
+                );
+                assert!(
+                    daemon.bar_visible(),
+                    "{nome}: a barra deveria voltar visível"
                 );
             }
         }

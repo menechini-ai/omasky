@@ -668,7 +668,7 @@ A barra só recebe os eventos do daemon e pede o detalhe da confirmação sob de
 - Foco de teclado (`WlrKeyboardFocus.Exclusive` com `PanelWindow`), camadas reais no Hyprland e animações/transições não foram exercitados no Hyprland real; os testes cobrem a lógica pura (`BarModel.js`) e a leitura estática do QML/instalador, com `hyprctl` simulado.
 - A barra depende do mesmo processo/instalação do overlay: se o overlay falhar ou estiver desligado, a barra também não funciona.
 - O `install` não sobrescreve: atualizar exige mover/apagar a pasta de destino antes.
-- Fora de `[overlay] enabled = true` não há como abrir a barra; em reunião/notas a barra não recebe conteúdo pela barra.
+- Fora de `[overlay] enabled = true` não há como abrir a barra; em reunião/notas a barra limpa ouvido/passo/resposta/pendência e ignora esses eventos, e o `bar_send` é recusado com "barra só funciona no modo normal".
 
 ## Serviço systemd e pacote
 
